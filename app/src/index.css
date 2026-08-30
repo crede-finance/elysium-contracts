@@ -1,0 +1,44 @@
+:root {
+  --bg: #ffffff;
+  --fg: #111111;
+  --badge-bg: #fde68a;
+  --badge-fg: #78350f;
+  font-family: system-ui, sans-serif;
+  color: var(--fg);
+  background: var(--bg);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111111;
+    --fg: #eeeeee;
+    --badge-bg: #78350f;
+    --badge-fg: #fde68a;
+  }
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+}
+
+main {
+  max-width: 48rem;
+  margin: 0 auto;
+  padding: 1rem;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.badge {
+  padding: 0.125rem 0.5rem;
+  border-radius: 0.25rem;
+  background: var(--badge-bg);
+  color: var(--badge-fg);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
