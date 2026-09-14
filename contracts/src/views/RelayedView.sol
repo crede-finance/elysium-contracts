@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.30;
+
+import {IMarketView} from "../interfaces/IMarketView.sol";
+import {IRelayedView} from "../interfaces/IRelayedView.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+
+/// Testnet market data with an owner-managed relayer allowlist.
+contract RelayedView is IRelayedView, Ownable {
+    /// @inheritdoc IRelayedView
+    mapping(address relayer => bool allowed) public isRelayer;
+    mapping(bytes32 underlying => Mark observation) private _marks;
+
+    constructor(address owner_) Ownable(owner_) {}
+
+    /// @inheritdoc IMarketView
+    function mark(bytes32 underlying) external view returns (Mark memory observation) {
+        observation = _marks[underlying];
+        require(observation.price != 0, NoMark(underlying));
+    }
+
+    /// @inheritdoc IRelayedView
+    function postMark(bytes32 underlying, uint256 price, uint64 coreBlock, uint64 coreTimestamp) external {
+        require(isRelayer[msg.sender], NotRelayer(msg.sender));
+        require(price != 0, ZeroPrice());
+        // The observation must be usable against the market's block clock.
+        // forge-lint: disable-next-line(block-timestamp)
+        require(coreTimestamp <= block.timestamp, MarkFromFuture(coreTimestamp, block.timestamp));
+        uint64 previous = _marks[underlying].coreTimestamp;
+        require(coreTimestamp > previous, MarkNotNewer(coreTimestamp, previous));
+
+        _marks[underlying] = Mark(price, coreBlock, coreTimestamp);
+        emit RelayedMarkPosted(underlying, price, coreBlock, coreTimestamp, msg.sender);
+    }
+
+    /// @inheritdoc IRelayedView
+    function setRelayer(address relayer, bool allowed) external onlyOwner {
+        require(relayer != address(0), ZeroAddress());
+        // The next statement emits RelayerSet for this allowlist update.
+        // forge-lint: disable-next-line(missing-events-access-control)
+        isRelayer[relayer] = allowed;
+        emit RelayerSet(relayer, allowed);
+    }
+}
