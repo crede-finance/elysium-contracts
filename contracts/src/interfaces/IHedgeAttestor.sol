@@ -68,8 +68,8 @@ interface IHedgeAttestor {
     /// @param threshold Signatures required.
     /// @param signerSetEpoch New epoch of the signer set.
     event SignerSetChanged(address[] signers, uint256 threshold, uint256 signerSetEpoch);
-    /// Emitted at deployment and on every change that leaves the threshold at one.
-    /// @param signer The only signature required.
+    /// Emitted for each eligible signer when a threshold of one allows any one of them to attest.
+    /// @param signer Signer that can attest alone.
     event SingleSignerAttestation(address indexed signer);
 
     error InvalidThreshold(uint256 threshold, uint256 signerCount);
@@ -110,7 +110,7 @@ interface IHedgeAttestor {
     /// the attestation kill switch. It stops funding and settlement and cannot stop an exit path, because
     /// `repay`, `cancelRequest`, `claim` and vault withdrawals never call the attestor.
     /// @param newSigners Strictly ascending, non-zero addresses; at most `maxSigners`.
-    /// @param newThreshold At least one, and at most the signer count unless the set is empty.
+    /// @param newThreshold Between one and the signer count, or any positive value to disable with an empty set.
     function setSigners(address[] calldata newSigners, uint256 newThreshold) external;
 
     /// Whether an address is in the current signer set.
