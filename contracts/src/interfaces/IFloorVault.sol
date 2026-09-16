@@ -16,9 +16,8 @@ import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
 /// closes the race in which a lender withdraws the funds between a borrower's request and its funding, and it
 /// is why a funded request can always be paid out.
 ///
-/// Fund movement. The vault pulls from the market with `transferFrom` and compares its own balance before and
-/// after. A prior push would have to be trusted; the pull lets the vault assert the amount at its own boundary
-/// and rejects fee-on-transfer tokens there.
+/// Fund movement. The vault pulls from the market with `transferFrom` and checks the sender's debit and its own
+/// receipt. This lets the vault assert the transferred amount at its boundary and reject fee-on-transfer tokens.
 ///
 /// Share inflation is handled by OpenZeppelin's virtual-share offset in the implementation, not here.
 interface IFloorVault is IERC4626 {
@@ -59,6 +58,8 @@ interface IFloorVault is IERC4626 {
     error OutstandingExceeded(uint256 requested, uint256 outstanding);
     error PremiumNotBelowPrincipal(uint256 premium, uint256 principal);
     error NoLoss(uint256 principal, uint256 recovered);
+    /// A positive deposit would round down to zero shares.
+    error DepositRoundsToZeroShares(uint256 assets);
     /// A transfer moved a different amount than requested. Fee-on-transfer and rebasing tokens are unsupported.
     error TransferAmountMismatch(uint256 expected, uint256 actual);
 
