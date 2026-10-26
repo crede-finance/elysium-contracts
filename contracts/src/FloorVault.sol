@@ -4,6 +4,7 @@ pragma solidity 0.8.30;
 import {IFloorVault} from "./interfaces/IFloorVault.sol";
 import {ExactTransfer} from "./libraries/ExactTransfer.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
 import {ERC20, IERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {ERC4626} from "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
@@ -11,7 +12,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /// A lender vault whose assets include face-value principal until a loan is repaid or resolved.
-contract FloorVault is IFloorVault, ERC4626, Ownable, ReentrancyGuard {
+contract FloorVault is IFloorVault, ERC4626, Ownable2Step, ReentrancyGuard {
     using ExactTransfer for IERC20;
 
     uint8 private constant SHARE_DECIMALS_OFFSET = 3;

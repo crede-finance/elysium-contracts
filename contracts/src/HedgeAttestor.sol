@@ -3,6 +3,7 @@ pragma solidity 0.8.30;
 
 import {IHedgeAttestor} from "./interfaces/IHedgeAttestor.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 
@@ -10,7 +11,7 @@ import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 // forge-lint: disable-start(require-revert-in-loop)
 
 /// EIP-712 verifier for the current bounded signer set. Consumption and expiry are checked by each market.
-contract HedgeAttestor is IHedgeAttestor, Ownable, EIP712 {
+contract HedgeAttestor is IHedgeAttestor, Ownable2Step, EIP712 {
     bytes32 private constant FILL_TYPEHASH = keccak256(
         "Fill(address market,uint256 requestId,bytes32 venue,bytes32 underlying,uint256 strike,uint64 expiry,uint256 quantity,uint256 premium,bytes32 venueRef,bytes32 executionId,uint64 validUntil,uint256 signerSetEpoch)"
     );

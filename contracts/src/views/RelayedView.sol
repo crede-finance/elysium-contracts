@@ -4,9 +4,10 @@ pragma solidity 0.8.30;
 import {IMarketView} from "../interfaces/IMarketView.sol";
 import {IRelayedView} from "../interfaces/IRelayedView.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
 /// Testnet market data with an owner-managed relayer allowlist.
-contract RelayedView is IRelayedView, Ownable {
+contract RelayedView is IRelayedView, Ownable2Step {
     /// @inheritdoc IRelayedView
     mapping(address relayer => bool allowed) public isRelayer;
     mapping(bytes32 underlying => Mark observation) private _marks;

@@ -8,6 +8,7 @@ import {IMarketView} from "./interfaces/IMarketView.sol";
 import {ExactTransfer} from "./libraries/ExactTransfer.sol";
 import {FloorMath} from "./libraries/FloorMath.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -22,7 +23,7 @@ import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 // forge-lint: disable-start(reentrancy-events)
 
 /// Orchestrates fixed-term loans, hedge settlement and auctions for one specified collateral asset.
-contract FloorMarket is IFloorMarket, Ownable, Pausable, ReentrancyGuard {
+contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
     using ExactTransfer for IERC20;
     using SafeERC20 for IERC20;
 

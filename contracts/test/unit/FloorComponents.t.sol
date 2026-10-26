@@ -73,6 +73,21 @@ contract FloorComponentsTest is FloorFixture {
         assertEq(d.vault.idle(), d.vault.reserved());
     }
 
+    function test_vaultOwnershipRequiresAcceptance() public {
+        FloorVault vault = FloorVault(address(d.vault));
+        address successor = makeAddr("successor");
+        vault.transferOwnership(successor);
+        assertEq(vault.owner(), address(this));
+        assertEq(vault.pendingOwner(), successor);
+        vm.prank(successor);
+        vm.expectPartialRevert(Ownable.OwnableUnauthorizedAccount.selector);
+        vault.setSupplyCap(0);
+        vm.prank(successor);
+        vault.acceptOwnership();
+        assertEq(vault.owner(), successor);
+        assertEq(vault.pendingOwner(), address(0));
+    }
+
     function test_relayOrderingAndStub() public {
         vm.expectRevert(abi.encodeWithSelector(IMarketView.NoMark.selector, TICKER));
         d.relayedView.mark(TICKER);
