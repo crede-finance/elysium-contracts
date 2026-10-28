@@ -53,6 +53,7 @@ interface IFloorVault is IERC4626 {
     error NotMarket(address caller);
     error MarketAlreadySet();
     error ZeroAddress();
+    error InvalidMarket(address market);
     error InsufficientIdle(uint256 requested, uint256 available);
     error ReservationExceeded(uint256 requested, uint256 reserved);
     error OutstandingExceeded(uint256 requested, uint256 outstanding);

@@ -79,6 +79,9 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
             ZeroAddress()
         );
         IERC20Metadata asset = IERC20Metadata(vault_.asset());
+        require(address(collateral_) != address(asset), CollateralIsVaultAsset());
+        require(underlying_ != bytes32(0), EmptyUnderlying());
+        require(treasury_ != address(vault_) && treasury_ != address(this), InvalidHedgeTreasury(treasury_));
         collateralToken = collateral_;
         usdc = asset;
         underlying = underlying_;
@@ -308,6 +311,10 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
     // A zero proposal explicitly cancels the handover.
     // forge-lint: disable-next-line(missing-zero-check)
     function proposeHedgeTreasury(address newHedgeTreasury) external onlyOwner {
+        require(
+            newHedgeTreasury != address(vault) && newHedgeTreasury != address(this),
+            InvalidHedgeTreasury(newHedgeTreasury)
+        );
         pendingHedgeTreasury = newHedgeTreasury;
         emit HedgeTreasuryProposed(newHedgeTreasury);
     }

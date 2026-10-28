@@ -44,6 +44,7 @@ contract FloorVault is IFloorVault, ERC4626, Ownable2Step, ReentrancyGuard {
     function setMarket(address newMarket) external onlyOwner {
         require(market == address(0), MarketAlreadySet());
         require(newMarket != address(0), ZeroAddress());
+        require(newMarket != address(this), InvalidMarket(newMarket));
         market = newMarket;
         emit MarketSet(newMarket);
     }

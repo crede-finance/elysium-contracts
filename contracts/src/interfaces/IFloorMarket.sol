@@ -206,6 +206,9 @@ interface IFloorMarket {
     error ZeroAddress();
     error ZeroAmount();
     error InvalidParams();
+    error CollateralIsVaultAsset();
+    error EmptyUnderlying();
+    error InvalidHedgeTreasury(address treasury);
     error NotAttestorSigner(address caller);
     error NotGuardian(address caller);
     error NotPendingHedgeTreasury(address caller);

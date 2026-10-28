@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
+import {FloorMarket} from "../../src/FloorMarket.sol";
 import {IFloorMarket} from "../../src/interfaces/IFloorMarket.sol";
 import {IFloorVault} from "../../src/interfaces/IFloorVault.sol";
 import {IHedgeAttestor} from "../../src/interfaces/IHedgeAttestor.sol";
@@ -12,6 +13,7 @@ import {PrecompileView} from "../../src/views/PrecompileView.sol";
 import {FloorFixture} from "../helpers/FloorFixture.sol";
 import {FloorDeployment} from "../invariant/FloorHandler.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 
 contract FloorMarketTest is FloorFixture {
@@ -185,6 +187,37 @@ contract FloorMarketTest is FloorFixture {
         _expectFillError(second, _fill(second), IFloorMarket.RequestTimedOut.selector);
         _market.cancelRequest(second);
         assertEq(_vault.reserved(), 0);
+    }
+
+    function test_rejectsInvalidDeploymentAndTreasuryAddresses() public {
+        address treasury = _market.hedgeTreasury();
+        vm.expectRevert(IFloorMarket.CollateralIsVaultAsset.selector);
+        _deployMarket(_usdc, TICKER, treasury);
+        vm.expectRevert(IFloorMarket.EmptyUnderlying.selector);
+        _deployMarket(_stock, bytes32(0), treasury);
+        vm.expectRevert(abi.encodeWithSelector(IFloorMarket.InvalidHedgeTreasury.selector, address(_vault)));
+        _deployMarket(_stock, TICKER, address(_vault));
+        address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
+        vm.expectRevert(abi.encodeWithSelector(IFloorMarket.InvalidHedgeTreasury.selector, predicted));
+        _deployMarket(_stock, TICKER, predicted);
+        vm.expectPartialRevert(IFloorMarket.InvalidHedgeTreasury.selector);
+        _market.proposeHedgeTreasury(address(_market));
+        vm.expectPartialRevert(IFloorMarket.InvalidHedgeTreasury.selector);
+        _market.proposeHedgeTreasury(address(_vault));
+    }
+
+    function _deployMarket(IERC20Metadata stock, bytes32 ticker, address treasury) private {
+        new FloorMarket(
+            address(this),
+            _deployment.guardian,
+            treasury,
+            stock,
+            ticker,
+            _vault,
+            _deployment.attestor,
+            _deployment.relayedView,
+            defaultParams()
+        );
     }
 
     function test_repayAtGraceEndUsesSnapshotAndCreditsHeldSettlement() public {

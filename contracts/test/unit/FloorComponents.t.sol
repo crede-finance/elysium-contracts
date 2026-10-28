@@ -73,6 +73,13 @@ contract FloorComponentsTest is FloorFixture {
         assertEq(d.vault.idle(), d.vault.reserved());
     }
 
+    function test_vaultRejectsZeroAssetRedemptionAndSelfMarket() public {
+        MockUSDC token = MockUSDC(address(d.market.usdc()));
+        FloorVault vault = new FloorVault(address(this), token, 1000 * UNIT);
+        vm.expectPartialRevert(IFloorVault.InvalidMarket.selector);
+        vault.setMarket(address(vault));
+    }
+
     function test_vaultOwnershipRequiresAcceptance() public {
         FloorVault vault = FloorVault(address(d.vault));
         address successor = makeAddr("successor");
