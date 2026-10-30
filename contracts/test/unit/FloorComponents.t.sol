@@ -64,6 +64,7 @@ contract FloorComponentsTest is FloorFixture {
         assertEq(d.vault.maxWithdraw(address(this)), 4000 * UNIT);
         uint256 maxRedeem = d.vault.maxRedeem(address(this));
         assertEq(d.vault.previewRedeem(maxRedeem), 4000 * UNIT);
+        assertEq(maxRedeem, d.vault.previewWithdraw(4000 * UNIT));
         vm.expectPartialRevert(ERC4626.ERC4626ExceededMaxRedeem.selector);
         d.vault.redeem(maxRedeem + 1, address(this), address(this));
         vm.expectPartialRevert(ERC4626.ERC4626ExceededMaxWithdraw.selector);
@@ -71,6 +72,7 @@ contract FloorComponentsTest is FloorFixture {
         d.vault.withdraw(4000 * UNIT, address(this), address(this));
         assertEq(d.vault.available(), 0);
         assertEq(d.vault.idle(), d.vault.reserved());
+        assertEq(d.vault.maxRedeem(address(this)), 0);
     }
 
     function test_vaultRejectsZeroAssetRedemptionAndSelfMarket() public {
@@ -78,6 +80,12 @@ contract FloorComponentsTest is FloorFixture {
         FloorVault vault = new FloorVault(address(this), token, 1000 * UNIT);
         vm.expectPartialRevert(IFloorVault.InvalidMarket.selector);
         vault.setMarket(address(vault));
+        token.mint(address(this), UNIT);
+        token.approve(address(vault), UNIT);
+        uint256 shares = vault.deposit(UNIT, address(this));
+        vm.expectRevert(abi.encodeWithSelector(IFloorVault.RedeemRoundsToZeroAssets.selector, 999));
+        vault.redeem(999, address(this), address(this));
+        assertEq(vault.balanceOf(address(this)), shares);
     }
 
     function test_vaultOwnershipRequiresAcceptance() public {

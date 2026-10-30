@@ -74,7 +74,6 @@ contract FloorHandler is Test {
     bytes32 public immutable UNDERLYING;
     uint256 public immutable SCALE;
     uint256 public immutable USDC_UNIT;
-    uint256 public immutable SHARE_UNIT;
 
     address[] internal _actors;
     // Candidate hedge treasuries are kept apart from the actors. I8 measures the premium as the treasury's
@@ -158,7 +157,6 @@ contract FloorHandler is Test {
         UNDERLYING = d.market.underlying();
         SCALE = FloorMath.priceScale(COLLATERAL.decimals(), USDC.decimals());
         USDC_UNIT = 10 ** USDC.decimals();
-        SHARE_UNIT = 10 ** d.vault.decimals();
         borrowCeiling =
             _max(d.market.params().borrowCap, d.market.outstandingPrincipal() + d.market.reservedPrincipal());
         _acceptedTreasury = d.market.hedgeTreasury();
@@ -180,15 +178,18 @@ contract FloorHandler is Test {
 
     modifier tracked(bytes32 action) {
         ++calls[action];
-        uint256 priceBefore = sharePrice();
-        uint256 collateralBefore = COLLATERAL.balanceOf(address(MARKET));
+        uint256[3] memory beforeAction =
+            [VAULT.totalAssets(), VAULT.totalSupply(), COLLATERAL.balanceOf(address(MARKET))];
         vm.recordLogs();
         _;
-        _afterAction(priceBefore, collateralBefore);
+        _afterAction(beforeAction[0], beforeAction[1], beforeAction[2]);
     }
 
-    function _afterAction(uint256 priceBefore, uint256 collateralBefore) internal {
-        if (sharePrice() < priceBefore && !_badDebtEmitted()) sharePriceFellWithoutBadDebt = true;
+    function _afterAction(uint256 assetsBefore, uint256 sharesBefore, uint256 collateralBefore) internal {
+        // The handler bounds amounts well below the range where these products can overflow.
+        uint256 afterPrice = (VAULT.totalAssets() + 1) * (sharesBefore + 1000);
+        uint256 beforePrice = (assetsBefore + 1) * (VAULT.totalSupply() + 1000);
+        if (afterPrice < beforePrice && !_badDebtEmitted()) sharePriceFellWithoutBadDebt = true;
 
         uint256 collateralAfter = COLLATERAL.balanceOf(address(MARKET));
         if (collateralAfter + _collateralOut != collateralBefore + _collateralIn) collateralMovementMismatch = true;
@@ -252,6 +253,27 @@ contract FloorHandler is Test {
         vm.stopPrank();
     }
 
+    function mint(uint256 actorSeed, uint256 shares) external tracked("mint") {
+        address lender = _actor(actorSeed);
+        uint256 limit = VAULT.maxMint(lender);
+        if (limit == 0) return;
+        shares = bound(shares, 1, limit);
+        uint256 assets = VAULT.previewMint(shares);
+        _give(USDC, lender, assets);
+        vm.startPrank(lender);
+        USDC.forceApprove(address(VAULT), assets);
+        VAULT.mint(shares, lender);
+        vm.stopPrank();
+    }
+
+    function donateUSDC(uint256 actorSeed, uint256 amountSeed, bool toVault) external tracked("donateUSDC") {
+        address donor = _actor(actorSeed);
+        uint256 amount = bound(amountSeed, 1, 10_000 * USDC_UNIT);
+        _give(USDC, donor, amount);
+        vm.prank(donor);
+        USDC.safeTransfer(toVault ? address(VAULT) : address(MARKET), amount);
+    }
+
     function withdraw(uint256 actorSeed, uint256 amount) external tracked("withdraw") {
         address lender = _actor(actorSeed);
         uint256 limit = VAULT.maxWithdraw(lender);
@@ -269,10 +291,12 @@ contract FloorHandler is Test {
         uint256 limit = VAULT.maxRedeem(lender);
         if (limit == 0) return;
         shares = bound(shares, 1, limit);
+        bool zeroAssets = VAULT.previewRedeem(shares) == 0;
         vm.prank(lender);
-        try VAULT.redeem(shares, lender, lender) {}
-        catch {
-            withdrawReverted = true;
+        try VAULT.redeem(shares, lender, lender) {
+            if (zeroAssets) withdrawReverted = true;
+        } catch {
+            if (!zeroAssets) withdrawReverted = true;
         }
     }
 
@@ -686,10 +710,6 @@ contract FloorHandler is Test {
     }
 
     // Views used by the invariants
-
-    function sharePrice() public view returns (uint256) {
-        return VAULT.convertToAssets(SHARE_UNIT);
-    }
 
     /// Largest repayment the loan's own terms allow (I4).
     function repaymentCap(uint256 id) external view returns (uint256) {

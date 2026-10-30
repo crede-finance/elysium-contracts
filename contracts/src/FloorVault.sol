@@ -134,9 +134,16 @@ contract FloorVault is IFloorVault, ERC4626, Ownable2Step, ReentrancyGuard {
     function maxRedeem(address owner) public view override(ERC4626, IERC4626) returns (uint256) {
         uint256 shares = balanceOf(owner);
         uint256 liquid = available();
-        if (previewRedeem(shares) <= liquid) return shares;
+        // Share redemption requires available liquidity.
+        // slither-disable-next-line incorrect-equality
+        if (liquid == 0) return 0;
+        uint256 assets = previewRedeem(shares);
+        if (assets <= liquid) return assets > 0 ? shares : 0;
         // Round up to the first share count redeemable for liquid + 1, then exclude it.
-        return _convertToShares(liquid + 1, Math.Rounding.Ceil) - 1;
+        uint256 limit = _convertToShares(liquid + 1, Math.Rounding.Ceil) - 1;
+        // Some asset amounts are skipped when one share is worth more than one base unit.
+        // Round up the share cost of the largest achievable payout to avoid burning excess shares.
+        return previewWithdraw(previewRedeem(limit));
     }
 
     function _decimalsOffset() internal pure override returns (uint8) {
@@ -183,6 +190,9 @@ contract FloorVault is IFloorVault, ERC4626, Ownable2Step, ReentrancyGuard {
         override
         nonReentrant
     {
+        // An explicit zero-amount operation remains valid.
+        // slither-disable-next-line incorrect-equality
+        require(shares == 0 || assets > 0, RedeemRoundsToZeroAssets(shares));
         if (caller != owner) _spendAllowance(owner, caller, shares);
         _burn(owner, shares);
         IERC20(asset()).send(receiver, assets);
