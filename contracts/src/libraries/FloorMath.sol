@@ -123,28 +123,41 @@ library FloorMath {
     /// @param scale Result of `priceScale` for the token pair.
     /// @return Value in USDC base units.
     function lotValue(uint256 collateral, uint256 referencePrice, uint256 scale) internal pure returns (uint256) {
-        // Rounds up: the auction buyer owes this to the vault side.
+        // Round up the reported reference value. Payment uses the exact lot value.
         return Math.mulDiv(collateral, referencePrice, scale, Math.Rounding.Ceil);
     }
 
     /// Dutch auction price: falls linearly from `startBps` to `floorBps` of the lot value, then holds.
-    /// @param lotValue_ Result of `lotValue`.
+    /// @param collateral Collateral amount in base units.
+    /// @param referencePrice Reference price in 1e18 USD per token.
+    /// @param scale Result of `priceScale` for the token pair.
     /// @param startBps Opening price as basis points of the lot value.
     /// @param floorBps Closing price as basis points of the lot value; at most `startBps`.
     /// @param elapsed Seconds since the auction started.
     /// @param duration Seconds over which the price falls; non-zero.
     /// @return Price in USDC base units for the whole lot.
-    function auctionPrice(uint256 lotValue_, uint16 startBps, uint16 floorBps, uint256 elapsed, uint64 duration)
-        internal
-        pure
-        returns (uint256)
-    {
+    function auctionPrice(
+        uint256 collateral,
+        uint256 referencePrice,
+        uint256 scale,
+        uint16 startBps,
+        uint16 floorBps,
+        uint256 elapsed,
+        uint64 duration
+    ) internal pure returns (uint256) {
         require(floorBps <= startBps && duration != 0, InvalidAuctionCurve(startBps, floorBps, duration));
         uint256 time = Math.min(elapsed, duration);
         // Keep the basis-point fraction exact. The products fit because the curve uses uint16 bps and uint64 seconds.
         uint256 weightedBps = uint256(startBps) * duration - uint256(startBps - floorBps) * time;
-        // Rounds up: the auction buyer owes this to the vault side.
-        return Math.mulDiv(lotValue_, weightedBps, BPS * duration, Math.Rounding.Ceil);
+        uint256 denominator = BPS * duration;
+        // Carry both remainders so the lot conversion and interpolation stay exact until final payment.
+        uint256 wholeLot = Math.mulDiv(collateral, referencePrice, scale);
+        uint256 fractionalLot = mulmod(collateral, referencePrice, scale);
+        uint256 wholePayment = Math.mulDiv(wholeLot, weightedBps, denominator);
+        uint256 fractionalPayment = mulmod(wholeLot, weightedBps, denominator);
+        // The scale is at most 1e36 and curve products fit within 80 bits.
+        // Round the combined fraction up once, in favor of the vault.
+        return wholePayment + Math.ceilDiv(fractionalPayment * scale + fractionalLot * weightedBps, scale * denominator);
     }
 
     /// Splits default proceeds: principal first, then interest, then surplus to the borrower.

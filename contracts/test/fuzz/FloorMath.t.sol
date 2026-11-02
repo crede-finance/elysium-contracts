@@ -27,7 +27,7 @@ contract FloorMathHarness {
         pure
         returns (uint256)
     {
-        return FloorMath.auctionPrice(lotValue, startBps, floorBps, elapsed, duration);
+        return FloorMath.auctionPrice(lotValue, 1, 1, startBps, floorBps, elapsed, duration);
     }
 
     function waterfall(uint256 proceeds, uint256 principal, uint256 repayment)
@@ -264,7 +264,11 @@ contract FloorMathTest is Test {
     // lotValue and auctionPrice: owed by the auction buyer, round up
 
     function test_auctionPrice_keepsFractionalBasisPoints() public pure {
-        assertEq(FloorMath.auctionPrice(10_000e6, 10_000, 9999, 5 minutes, 10 minutes), 9_999_500_000);
+        assertEq(FloorMath.auctionPrice(10_000e6, 1, 1, 10_000, 9999, 5 minutes, 10 minutes), 9_999_500_000);
+    }
+
+    function test_auctionPrice_preservesFractionalLotValue() public pure {
+        assertEq(FloorMath.auctionPrice(10_001, 1, 10_000, 15_000, 5000, 0, 1), 2);
     }
 
     function testFuzz_auctionPrice_roundsPaymentUpOnce(
@@ -280,8 +284,9 @@ contract FloorMathTest is Test {
         duration = uint64(bound(duration, 1, type(uint64).max));
         elapsed = bound(elapsed, 0, duration);
         uint256 numerator = lot * (uint256(startBps) * (duration - elapsed) + uint256(floorBps) * elapsed);
-        uint256 denominator = BPS * duration;
-        uint256 price = FloorMath.auctionPrice(lot, startBps, floorBps, elapsed, duration);
+        uint256 scale = 10 ** (lot % 37);
+        uint256 denominator = BPS * duration * scale;
+        uint256 price = FloorMath.auctionPrice(lot, 1, scale, startBps, floorBps, elapsed, duration);
         assertGe(price * denominator, numerator);
         if (price > 0) assertLt((price - 1) * denominator, numerator);
     }
@@ -304,8 +309,8 @@ contract FloorMathTest is Test {
         startBps = uint16(bound(startBps, 1, 2 * BPS));
         floorBps = uint16(bound(floorBps, 1, startBps));
         duration = uint64(bound(duration, 1, 30 days));
-        uint256 atStart = FloorMath.auctionPrice(lot, startBps, floorBps, 0, duration);
-        uint256 atEnd = FloorMath.auctionPrice(lot, startBps, floorBps, duration, duration);
+        uint256 atStart = FloorMath.auctionPrice(lot, 1, 1, startBps, floorBps, 0, duration);
+        uint256 atEnd = FloorMath.auctionPrice(lot, 1, 1, startBps, floorBps, duration, duration);
         assertGe(atStart * BPS, lot * startBps);
         if (atStart > 0) assertLt((atStart - 1) * BPS, lot * startBps);
         assertGe(atEnd * BPS, lot * floorBps);
@@ -326,12 +331,12 @@ contract FloorMathTest is Test {
         duration = uint64(bound(duration, 1, 30 days));
         elapsed = bound(elapsed, 0, 60 days);
         later = bound(later, 0, 60 days);
-        uint256 price = FloorMath.auctionPrice(lot, startBps, floorBps, elapsed, duration);
-        uint256 laterPrice = FloorMath.auctionPrice(lot, startBps, floorBps, elapsed + later, duration);
-        uint256 floorPrice = FloorMath.auctionPrice(lot, startBps, floorBps, duration, duration);
+        uint256 price = FloorMath.auctionPrice(lot, 1, 1, startBps, floorBps, elapsed, duration);
+        uint256 laterPrice = FloorMath.auctionPrice(lot, 1, 1, startBps, floorBps, elapsed + later, duration);
+        uint256 floorPrice = FloorMath.auctionPrice(lot, 1, 1, startBps, floorBps, duration, duration);
         assertLe(laterPrice, price);
         assertGe(laterPrice, floorPrice);
-        assertLe(price, FloorMath.auctionPrice(lot, startBps, floorBps, 0, duration));
+        assertLe(price, FloorMath.auctionPrice(lot, 1, 1, startBps, floorBps, 0, duration));
         if (elapsed >= duration) assertEq(price, floorPrice);
     }
 

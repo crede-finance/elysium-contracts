@@ -361,9 +361,10 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
         require(!loan.sold, AlreadySold(loanId));
         Request storage request = _requests[loanId];
         Terms storage terms = request.terms;
-        uint256 lotValue = FloorMath.lotValue(request.collateral, loan.referencePrice, priceScale);
         return FloorMath.auctionPrice(
-            lotValue,
+            request.collateral,
+            loan.referencePrice,
+            priceScale,
             terms.auctionStartBps,
             terms.auctionFloorBps,
             block.timestamp - loan.auctionStartedAt,
