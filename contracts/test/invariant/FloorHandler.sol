@@ -447,15 +447,20 @@ contract FloorHandler is Test {
         if (++executionFundedCount[fill.venue][fill.executionId] > 1) executionUsedTwice = true;
     }
 
-    function rejectRequest(uint256 idSeed) external tracked("rejectRequest") {
+    function rejectRequest(uint256 idSeed, uint256 signerSeed) external tracked("rejectRequest") {
         if (_ids.length == 0) return;
         uint256 id = _id(idSeed);
         IFloorMarket.Request memory r = MARKET.getRequest(id);
-        uint256 balanceBefore = COLLATERAL.balanceOf(r.borrower);
-        vm.prank(vm.addr(_keys[0]));
+        uint256 creditBefore = MARKET.claimableCollateral(r.borrower);
+        address signer = vm.addr(_keys[signerSeed % SIGNER_KEY_COUNT]);
+        bool authorized = ATTESTOR.isSigner(signer) && r.status == IFloorMarket.RequestStatus.Pending;
+        vm.prank(signer);
         try MARKET.rejectRequest(id) {
-            _recordCollateralExit(id, r.borrower, balanceBefore, r.collateral);
-        } catch {}
+            if (!authorized) illegalTransition = true;
+            _recordCollateralCredit(id, r, creditBefore);
+        } catch {
+            if (authorized) illegalTransition = true;
+        }
     }
 
     function cancelRequest(uint256 idSeed) external tracked("cancelRequest") {
@@ -463,14 +468,19 @@ contract FloorHandler is Test {
         uint256 id = _id(idSeed);
         IFloorMarket.Request memory r = MARKET.getRequest(id);
         bool timedOut = block.timestamp > uint256(r.requestedAt) + r.terms.requestTimeout;
-        uint256 balanceBefore = COLLATERAL.balanceOf(r.borrower);
+        uint256 creditBefore = MARKET.claimableCollateral(r.borrower);
         // The handler itself is neither the borrower nor a signer.
         try MARKET.cancelRequest(id) {
             if (!timedOut) earlyExpiryAccepted = true;
-            _recordCollateralExit(id, r.borrower, balanceBefore, r.collateral);
+            _recordCollateralCredit(id, r, creditBefore);
         } catch {
             if (timedOut && r.status == IFloorMarket.RequestStatus.Pending) expiryReverted = true;
         }
+    }
+
+    function _recordCollateralCredit(uint256 id, IFloorMarket.Request memory r, uint256 creditBefore) private {
+        ++collateralExits[id];
+        if (MARKET.claimableCollateral(r.borrower) != creditBefore + r.collateral) collateralMovementMismatch = true;
     }
 
     // Loans
@@ -492,12 +502,12 @@ contract FloorHandler is Test {
         address payer = _actor(payerSeed);
         _give(USDC, payer, loan.repayment);
         bool windowOpen = block.timestamp <= uint256(r.expiry) + r.terms.gracePeriod;
-        uint256 balanceBefore = COLLATERAL.balanceOf(r.borrower);
+        uint256 creditBefore = MARKET.claimableCollateral(r.borrower);
         vm.startPrank(payer);
         USDC.forceApprove(address(MARKET), loan.repayment);
         try MARKET.repay(id) {
             if (!windowOpen) lateRepayAccepted = true;
-            _recordCollateralExit(id, r.borrower, balanceBefore, r.collateral);
+            _recordCollateralCredit(id, r, creditBefore);
         } catch {
             if (windowOpen) repayReverted = true;
         }
@@ -592,6 +602,22 @@ contract FloorHandler is Test {
         try MARKET.claim() {}
         catch {
             if (owed) claimReverted = true;
+        }
+    }
+
+    function claimCollateral(uint256 actorSeed) external tracked("claimCollateral") {
+        address account = _actor(actorSeed);
+        uint256 owed = MARKET.claimableCollateral(account);
+        uint256 balanceBefore = COLLATERAL.balanceOf(account);
+        vm.prank(account);
+        try MARKET.claimCollateral() returns (uint256 amount) {
+            _collateralOut = amount;
+            if (amount != owed || COLLATERAL.balanceOf(account) != balanceBefore + owed) {
+                collateralMovementMismatch = true;
+            }
+            if (MARKET.claimableCollateral(account) != 0) collateralMovementMismatch = true;
+        } catch {
+            if (owed != 0) claimReverted = true;
         }
     }
 

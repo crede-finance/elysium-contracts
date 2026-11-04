@@ -181,12 +181,44 @@ contract FloorMarketTest is FloorFixture {
         _market.rejectRequest(first);
         _expectFillError(first, _fill(first), IFloorMarket.RequestNotPending.selector);
         assertEq(_vault.reserved(), PRINCIPAL);
-        assertEq(_stock.balanceOf(_borrower), 2 * COLLATERAL);
+        assertEq(_stock.balanceOf(_borrower), COLLATERAL);
+        assertEq(_market.claimableCollateral(_borrower), COLLATERAL);
 
         vm.warp(vm.getBlockTimestamp() + _market.params().requestTimeout + 1);
         _expectFillError(second, _fill(second), IFloorMarket.RequestTimedOut.selector);
         _market.cancelRequest(second);
         assertEq(_vault.reserved(), 0);
+        assertEq(_market.claimableCollateral(_borrower), 2 * COLLATERAL);
+        vm.prank(_borrower);
+        assertEq(_market.claimCollateral(), 2 * COLLATERAL);
+    }
+
+    function test_refundTransferFailureDoesNotBlockReservationRelease() public {
+        uint256 rejected = _request(MAX_PREMIUM);
+        uint256 expired = _request(MAX_PREMIUM);
+        vm.mockCallRevert(
+            address(_stock), abi.encodeCall(_stock.transfer, (_borrower, COLLATERAL)), bytes("borrower frozen")
+        );
+        vm.prank(vm.addr(_deployment.signerKeys[0]));
+        _market.rejectRequest(rejected);
+        vm.warp(vm.getBlockTimestamp() + _market.params().requestTimeout + 1);
+        _market.cancelRequest(expired);
+        assertEq(_vault.reserved(), 0);
+        assertEq(_market.claimableCollateral(_borrower), 2 * COLLATERAL);
+
+        vm.mockCallRevert(
+            address(_stock), abi.encodeCall(_stock.transfer, (_borrower, 2 * COLLATERAL)), bytes("borrower frozen")
+        );
+        vm.prank(_borrower);
+        vm.expectRevert(bytes("borrower frozen"));
+        _market.claimCollateral();
+        assertEq(_market.claimableCollateral(_borrower), 2 * COLLATERAL);
+
+        vm.clearMockedCalls();
+        vm.prank(_borrower);
+        assertEq(_market.claimCollateral(), 2 * COLLATERAL);
+        assertEq(_market.claimableCollateral(_borrower), 0);
+        assertEq(_stock.balanceOf(_borrower), 3 * COLLATERAL);
     }
 
     function test_rejectsInvalidDeploymentAndTreasuryAddresses() public {
@@ -220,6 +252,33 @@ contract FloorMarketTest is FloorFixture {
         );
     }
 
+    function test_thirdPartyRepaymentSucceedsWhenBorrowerCannotReceiveCollateral() public {
+        uint256 id = _request(MAX_PREMIUM);
+        _fund(id);
+        uint256 repayment = _market.getLoan(id).repayment;
+        uint256 vaultBefore = _usdc.balanceOf(address(_vault));
+        _usdc.mint(address(this), repayment);
+        bytes memory transfer = abi.encodeCall(_stock.transfer, (_borrower, COLLATERAL));
+        vm.mockCallRevert(address(_stock), transfer, bytes("borrower frozen"));
+
+        _market.repay(id);
+        assertEq(uint256(_market.getLoan(id).status), uint256(IFloorMarket.LoanStatus.Repaid));
+        assertEq(_usdc.balanceOf(address(_vault)), vaultBefore + repayment);
+        assertEq(_vault.outstandingPrincipal(), 0);
+        assertEq(_market.claimableCollateral(_borrower), COLLATERAL);
+        assertEq(_market.claimableCollateral(address(this)), 0);
+
+        vm.prank(_borrower);
+        vm.expectRevert(bytes("borrower frozen"));
+        _market.claimCollateral();
+        assertEq(_market.claimableCollateral(_borrower), COLLATERAL);
+
+        vm.clearMockedCalls();
+        vm.prank(_borrower);
+        assertEq(_market.claimCollateral(), COLLATERAL);
+        assertEq(_stock.balanceOf(_borrower), 3 * COLLATERAL);
+    }
+
     function test_repayAtGraceEndUsesSnapshotAndCreditsHeldSettlement() public {
         uint256 id = _request(MAX_PREMIUM);
         IFloorMarket.Request memory request = _market.getRequest(id);
@@ -242,6 +301,9 @@ contract FloorMarketTest is FloorFixture {
         _usdc.mint(address(this), repayment);
         _market.repay(id);
         assertEq(_vault.outstandingPrincipal(), 0);
+        assertEq(_market.claimableCollateral(_borrower), COLLATERAL);
+        vm.prank(_borrower);
+        assertEq(_market.claimCollateral(), COLLATERAL);
         assertEq(_stock.balanceOf(_borrower), 3 * COLLATERAL);
         assertEq(_market.claimable(_borrower), 1000 * UNIT);
         vm.prank(_borrower);

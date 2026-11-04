@@ -71,6 +71,10 @@ abstract contract FloorInvariants is Test {
                 || (loan.status == IFloorMarket.LoanStatus.Defaulted && !loan.sold);
             if (inCustody) held += r.collateral;
         }
+        address[] memory actors = handler.actors();
+        for (uint256 i = 0; i < actors.length; ++i) {
+            held += market.claimableCollateral(actors[i]);
+        }
         assertEq(collateral.balanceOf(address(market)), held + handler.unsolicitedCollateral(), "I2 collateral");
         assertFalse(handler.collateralMovementMismatch(), "I2 unexpected collateral movement");
     }
@@ -226,6 +230,10 @@ abstract contract FloorInvariants is Test {
         assertEq(vault.available(), availableBefore + r.principal);
         assertEq(vault.reserved(), 0);
         assertEq(market.reservedPrincipal(), 0);
+        assertEq(collateral.balanceOf(borrower), borrowerBefore);
+        assertEq(market.claimableCollateral(borrower), r.collateral);
+        vm.prank(borrower);
+        assertEq(market.claimCollateral(), r.collateral);
         assertEq(collateral.balanceOf(borrower), borrowerBefore + r.collateral);
         assertEq(collateral.balanceOf(caller), 0);
         vm.expectRevert(

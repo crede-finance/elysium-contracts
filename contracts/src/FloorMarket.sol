@@ -54,6 +54,8 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
     /// @inheritdoc IFloorMarket
     mapping(address account => uint256 amount) public claimable;
     /// @inheritdoc IFloorMarket
+    mapping(address account => uint256 amount) public claimableCollateral;
+    /// @inheritdoc IFloorMarket
     mapping(bytes32 digest => bool consumed) public fillUsed;
     /// @inheritdoc IFloorMarket
     mapping(bytes32 venue => mapping(bytes32 executionId => bool consumed)) public executionUsed;
@@ -169,7 +171,8 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
         Request storage request = _pendingRequest(requestId);
         request.status = RequestStatus.Rejected;
         emit RequestRejected(requestId, msg.sender);
-        _releaseCollateral(request);
+        _creditCollateral(requestId, request);
+        vault.release(request.principal);
     }
 
     /// @inheritdoc IFloorMarket
@@ -179,7 +182,8 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
         require(block.timestamp > cutoff, RequestNotTimedOut(requestId, cutoff));
         request.status = RequestStatus.Cancelled;
         emit RequestCancelled(requestId);
-        _releaseCollateral(request);
+        _creditCollateral(requestId, request);
+        vault.release(request.principal);
     }
 
     /// @inheritdoc IFloorMarket
@@ -193,11 +197,11 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
         loan.status = LoanStatus.Repaid;
         loan.vaultReceived = repayment;
         _credit(request.borrower, loanId, loan.payoff);
+        _creditCollateral(loanId, request);
 
         emit LoanRepaid(loanId, msg.sender, repayment);
         usdc.pull(msg.sender, repayment);
         _payVault(request.principal, request.principal, repayment - request.principal);
-        collateralToken.send(request.borrower, request.collateral);
     }
 
     /// @inheritdoc IFloorMarket
@@ -295,6 +299,15 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
         delete claimable[msg.sender];
         emit Claimed(msg.sender, amount);
         usdc.send(msg.sender, amount);
+    }
+
+    /// @inheritdoc IFloorMarket
+    function claimCollateral() external nonReentrant returns (uint256 amount) {
+        amount = claimableCollateral[msg.sender];
+        require(amount != 0, NothingToClaim(msg.sender));
+        delete claimableCollateral[msg.sender];
+        emit CollateralClaimed(msg.sender, amount);
+        collateralToken.send(msg.sender, amount);
     }
 
     /// @inheritdoc IFloorMarket
@@ -478,9 +491,9 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
         return uint256(request.expiry) + request.terms.gracePeriod;
     }
 
-    function _releaseCollateral(Request storage request) private {
-        vault.release(request.principal);
-        collateralToken.send(request.borrower, request.collateral);
+    function _creditCollateral(uint256 requestId, Request storage request) private {
+        claimableCollateral[request.borrower] += request.collateral;
+        emit CollateralClaimableCredited(request.borrower, requestId, request.collateral);
     }
 
     function _credit(address borrower, uint256 loanId, uint256 amount) private {
