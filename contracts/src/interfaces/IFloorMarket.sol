@@ -311,7 +311,7 @@ interface IFloorMarket {
 
     /// Records the put's settlement after expiry and pulls the payoff from the hedge treasury. Callable by
     /// anyone, once per loan. Requires `settlement.market == address(this)`, `settlement.loanId == loanId`,
-    /// `expiry <= settledAt <= now` and `now <= validUntil`.
+    /// `expiry <= settledAt <= now` and `now <= validUntil`. An attested zero price pays the full floor value.
     ///
     /// The payoff is computed on-chain from the attested price and the loan's own collateral and strike. The
     /// signers attest one number, the settlement price, which can be checked against the venue's public record;

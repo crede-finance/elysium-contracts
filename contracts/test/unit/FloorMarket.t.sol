@@ -15,6 +15,7 @@ import {FloorDeployment} from "../invariant/FloorHandler.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
+import {Vm} from "forge-std/Vm.sol";
 
 contract FloorMarketTest is FloorFixture {
     uint256 private constant COLLATERAL = 100e18;
@@ -236,6 +237,47 @@ contract FloorMarketTest is FloorFixture {
         _market.proposeHedgeTreasury(address(_market));
         vm.expectPartialRevert(IFloorMarket.InvalidHedgeTreasury.selector);
         _market.proposeHedgeTreasury(address(_vault));
+    }
+
+    function test_zeroSettlementRequiresAttestationAndPaysFullFloor() public {
+        uint256 id = _request(MAX_PREMIUM);
+        _fund(id);
+        IFloorMarket.Request memory r = _market.getRequest(id);
+        vm.warp(r.expiry);
+        IHedgeAttestor.Settlement memory zero = _settlement(id, 0);
+        vm.expectPartialRevert(IHedgeAttestor.NotEnoughSignatures.selector);
+        _market.settleHedge(id, zero, new bytes[](0));
+        assertFalse(_market.getLoan(id).hedgeSettled);
+
+        _settle(id, 0);
+        assertEq(_market.getLoan(id).payoff, 9000 * UNIT);
+        vm.warp(uint256(r.expiry) + r.terms.gracePeriod + 1);
+        _market.startAuction(id);
+        assertEq(_market.auctionPrice(id), 0);
+        _market.buy(id);
+        _market.resolve(id);
+        assertEq(_market.getLoan(id).vaultReceived, _market.getLoan(id).repayment);
+        assertEq(_market.claimable(_borrower), 9000 * UNIT - _market.getLoan(id).repayment);
+    }
+
+    function test_zeroPayoffAfterResolutionEmitsSettlementOnly() public {
+        uint256 id = _request(MAX_PREMIUM);
+        _fund(id);
+        IFloorMarket.Request memory r = _market.getRequest(id);
+        vm.warp(uint256(r.expiry) + r.terms.settlementDeadline + 1);
+        _market.startAuction(id);
+        vm.warp(vm.getBlockTimestamp() + r.terms.auctionDuration);
+        _market.buy(id);
+        _market.resolve(id);
+        uint256 received = _market.getLoan(id).vaultReceived;
+
+        vm.recordLogs();
+        _settle(id, STRIKE);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        assertEq(logs[0].topics[0], IFloorMarket.HedgeSettled.selector);
+        assertTrue(_market.getLoan(id).hedgeSettled);
+        assertEq(_market.getLoan(id).vaultReceived, received);
     }
 
     function _deployMarket(IERC20Metadata stock, bytes32 ticker, address treasury) private {

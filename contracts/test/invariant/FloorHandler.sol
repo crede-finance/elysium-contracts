@@ -60,7 +60,7 @@ contract FloorHandler is Test {
     uint256 internal constant VALID_FILL_VARIANTS = 5;
     uint256 internal constant FILL_VARIANTS = 16;
     uint256 internal constant VALID_SETTLEMENT_VARIANTS = 4;
-    uint256 internal constant SETTLEMENT_VARIANTS = 11;
+    uint256 internal constant SETTLEMENT_VARIANTS = 12;
 
     IFloorMarket public immutable MARKET;
     IFloorVault public immutable VAULT;
@@ -514,7 +514,7 @@ contract FloorHandler is Test {
         vm.stopPrank();
     }
 
-    /// Variants 0 to 3 are well formed and succeed once the loan has expired. Variants 4 to 10 each break one
+    /// Variants 0 to 3 are well formed and succeed once the loan has expired. Variants 4 to 11 each break one
     /// rule and must never be accepted. The treasury is funded and approved in every case, so an invalid
     /// settlement can only be stopped by the market's own checks, not by a missing balance.
     function settleHedge(uint256 idSeed, uint256 priceSeed, uint256 variant) external tracked("settleHedge") {
@@ -540,15 +540,16 @@ contract FloorHandler is Test {
         if (variant == 7) settlement.validUntil = uint64(block.timestamp - 1);
         if (variant == 9) --settlement.signerSetEpoch;
         if (variant == 10) settlement.market = address(this);
+        if (variant == 0 || variant == 11) settlement.settlementPrice = 0;
 
         address treasury = MARKET.hedgeTreasury();
-        uint256 payoff = FloorMath.payoff(r.collateral, r.strike, price, SCALE);
+        uint256 payoff = FloorMath.payoff(r.collateral, r.strike, settlement.settlementPrice, SCALE);
         _give(USDC, treasury, payoff);
         vm.startPrank(treasury);
         USDC.forceApprove(address(MARKET), payoff);
         vm.stopPrank();
 
-        bytes[] memory signatures = _sign(ATTESTOR.settlementDigest(settlement), variant == 8);
+        bytes[] memory signatures = _sign(ATTESTOR.settlementDigest(settlement), variant == 8 || variant == 11);
         try MARKET.settleHedge(id, settlement, signatures) {
             if (variant >= VALID_SETTLEMENT_VARIANTS) invalidSettlementAccepted = true;
             if (++settledCount[id] > 1) hedgeSettledTwice = true;

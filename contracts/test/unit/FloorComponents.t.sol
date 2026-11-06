@@ -399,6 +399,50 @@ contract FloorComponentsTest is FloorFixture {
         d.attestor.verifyFill(fill, signatures);
     }
 
+    function testFuzz_settlementBindsChainAndPriceAtThreshold(uint256 settlementPrice, uint64 otherChain, uint8 count)
+        public
+    {
+        vm.assume(otherChain != block.chainid);
+        uint256 threshold = bound(count, 2, 3);
+        uint256[] memory keys = d.signerKeys;
+        address[] memory signers = new address[](keys.length);
+        for (uint256 i = 0; i < keys.length; ++i) {
+            for (uint256 j = i; j > 0 && vm.addr(keys[j - 1]) > vm.addr(keys[j]); --j) {
+                (keys[j - 1], keys[j]) = (keys[j], keys[j - 1]);
+            }
+        }
+        for (uint256 i = 0; i < keys.length; ++i) {
+            signers[i] = vm.addr(keys[i]);
+        }
+        d.attestor.setSigners(signers, threshold);
+        IHedgeAttestor.Settlement memory settlement = IHedgeAttestor.Settlement({
+            market: address(d.market),
+            loanId: 1,
+            settlementPrice: settlementPrice,
+            settledAt: 10_000,
+            validUntil: 10_001,
+            signerSetEpoch: d.attestor.signerSetEpoch()
+        });
+        bytes32 digest = d.attestor.settlementDigest(settlement);
+        bytes[] memory signatures = new bytes[](threshold);
+        bytes[] memory insufficient = new bytes[](threshold - 1);
+        for (uint256 i = 0; i < threshold; ++i) {
+            signatures[i] = _signature(keys[i], digest);
+            if (i < insufficient.length) insufficient[i] = signatures[i];
+        }
+        vm.expectPartialRevert(IHedgeAttestor.NotEnoughSignatures.selector);
+        d.attestor.verifySettlement(settlement, insufficient);
+        assertEq(d.attestor.verifySettlement(settlement, signatures), digest);
+
+        settlement.settlementPrice = ~settlementPrice;
+        vm.expectPartialRevert(IHedgeAttestor.NotASigner.selector);
+        d.attestor.verifySettlement(settlement, signatures);
+        settlement.settlementPrice = settlementPrice;
+        vm.chainId(otherChain);
+        vm.expectPartialRevert(IHedgeAttestor.NotASigner.selector);
+        d.attestor.verifySettlement(settlement, signatures);
+    }
+
     function _signature(uint256 key, bytes32 digest) private pure returns (bytes memory) {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
         return abi.encodePacked(r, s, v);

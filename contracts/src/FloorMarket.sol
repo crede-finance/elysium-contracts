@@ -231,7 +231,7 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
         uint256 toVault = 0;
         if (loan.status == LoanStatus.Repaid) {
             _credit(request.borrower, loanId, payoff);
-        } else if (loan.status == LoanStatus.Resolved) {
+        } else if (loan.status == LoanStatus.Resolved && payoff != 0) {
             uint256 toBorrower;
             (toVault, toBorrower) = FloorMath.lateRecovery(payoff, loan.repayment, loan.vaultReceived);
             loan.vaultReceived += toVault;
