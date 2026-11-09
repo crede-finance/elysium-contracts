@@ -8,8 +8,8 @@ interface IMarketView {
     /// Sources with finer timestamps round down to whole Unix seconds so the reported mark is never newer
     /// than the original observation.
     /// @param price USD per one whole token, 1e18 fixed point.
-    /// @param coreBlock HyperCore block height of the observation.
-    /// @param coreTimestamp HyperCore timestamp of the observation, unix seconds, rounded down.
+    /// @param coreBlock HyperCore block height of the observation, or zero for simulated data.
+    /// @param coreTimestamp Observation time in Unix seconds, rounded down. Simulated posts use inclusion time.
     struct Mark {
         uint256 price;
         uint64 coreBlock;
