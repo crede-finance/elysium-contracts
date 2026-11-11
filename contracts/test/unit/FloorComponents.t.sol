@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
+import {FloorMarket} from "../../src/FloorMarket.sol";
 import {FloorVault} from "../../src/FloorVault.sol";
+import {IFloorMarket} from "../../src/interfaces/IFloorMarket.sol";
 import {IFloorVault} from "../../src/interfaces/IFloorVault.sol";
 import {IHedgeAttestor} from "../../src/interfaces/IHedgeAttestor.sol";
 import {IMarketView} from "../../src/interfaces/IMarketView.sol";
@@ -86,6 +88,37 @@ contract FloorComponentsTest is FloorFixture {
         vm.expectRevert(abi.encodeWithSelector(IFloorVault.RedeemRoundsToZeroAssets.selector, 999));
         vault.redeem(999, address(this), address(this));
         assertEq(vault.balanceOf(address(this)), shares);
+    }
+
+    function test_marketRejectsFeeOnTransferCollateralAndRollsBackReservation() public {
+        TransferFeeToken stock = new TransferFeeToken();
+        MockUSDC token = MockUSDC(address(d.market.usdc()));
+        FloorVault vault = new FloorVault(address(this), token, 100_000 * UNIT);
+        FloorMarket market = new FloorMarket(
+            address(this),
+            d.guardian,
+            d.market.hedgeTreasury(),
+            stock,
+            TICKER,
+            vault,
+            d.attestor,
+            d.relayedView,
+            defaultParams()
+        );
+        vault.setMarket(address(market));
+        token.mint(address(this), 10_000 * UNIT);
+        token.approve(address(vault), 10_000 * UNIT);
+        vault.deposit(10_000 * UNIT, address(this));
+        vm.prank(d.relayer);
+        d.relayedView.postMark(TICKER, 100e18, 1, uint64(vm.getBlockTimestamp()));
+
+        stock.approve(address(market), 100e18);
+        stock.setFee(TransferFeeToken.Fee.Recipient);
+        vm.expectRevert(abi.encodeWithSelector(IFloorMarket.TransferAmountMismatch.selector, 100e18, 100e18 - 1));
+        market.requestLoan(100e18, 90e18, uint64(vm.getBlockTimestamp() + 7 days), 8000 * UNIT, 125 * UNIT);
+        assertEq(market.nextRequestId(), 1);
+        assertEq(stock.balanceOf(address(market)), 0);
+        assertEq(vault.reserved(), 0);
     }
 
     function test_vaultOwnershipRequiresAcceptance() public {
