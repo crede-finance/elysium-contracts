@@ -57,8 +57,8 @@ contract FloorHandler is Test {
     uint256 internal constant TREASURY_COUNT = 3;
     uint256 internal constant SIGNER_KEY_COUNT = 3;
     uint256 internal constant UNKNOWN_SIGNER_KEY = 0xBADC0DE;
-    uint256 internal constant VALID_FILL_VARIANTS = 5;
-    uint256 internal constant FILL_VARIANTS = 16;
+    uint256 internal constant VALID_FILL_VARIANTS = 6;
+    uint256 internal constant FILL_VARIANTS = 18;
     uint256 internal constant VALID_SETTLEMENT_VARIANTS = 4;
     uint256 internal constant SETTLEMENT_VARIANTS = 12;
 
@@ -349,7 +349,7 @@ contract FloorHandler is Test {
         uint64 expiry = uint64(block.timestamp + bound(termSeed, p.minTerm / 2, uint256(p.maxTerm) + 1 hours));
         uint256 cap = FloorMath.maxRepayment(FloorMath.floorValue(collateral, strike, SCALE), p.bufferBps);
         uint256 principal = cap * bound(principalSeed, 100, 10_050) / BPS;
-        uint256 maxPremium = principal * bound(premiumSeed, 0, 2000) / BPS;
+        uint256 maxPremium = principal * bound(premiumSeed, 0, 11_000) / BPS;
         if (collateral == 0) return;
 
         _requestLoan(borrower, collateral, strike, expiry, principal, maxPremium);
@@ -406,7 +406,14 @@ contract FloorHandler is Test {
             validUntil: uint64(block.timestamp + 60),
             signerSetEpoch: ATTESTOR.signerSetEpoch()
         });
-        if (variant == 5) fill.strike += 1;
+        if (variant == 5) fill.quantity += 1;
+        if (variant == 16) fill.strike += 1;
+        if (variant == 17) {
+            if (r.maxPremium < r.principal) return;
+            fill.premium = r.principal;
+        } else if (variant < VALID_FILL_VARIANTS && fill.premium >= r.principal) {
+            fill.premium = r.principal - 1;
+        }
         if (variant == 6) fill.expiry += 1;
         if (variant == 7) fill.underlying = bytes32("WRONG");
         if (variant == 8) fill.quantity -= 1;

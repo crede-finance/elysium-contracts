@@ -167,7 +167,15 @@ abstract contract FloorInvariants is Test {
         for (uint256 i = 0; i < actors.length; ++i) {
             owed += market.claimable(actors[i]);
         }
-        assertLe(owed, usdc.balanceOf(address(market)), "claimable not backed by market USDC");
+        uint256[] memory ids = handler.ids();
+        for (uint256 i = 0; i < ids.length; ++i) {
+            IFloorMarket.Loan memory loan = market.getLoan(ids[i]);
+            if (loan.status == IFloorMarket.LoanStatus.Active || loan.status == IFloorMarket.LoanStatus.Defaulted) {
+                owed += loan.payoff;
+            }
+            if (loan.status == IFloorMarket.LoanStatus.Defaulted && loan.sold) owed += loan.saleProceeds;
+        }
+        assertLe(owed, usdc.balanceOf(address(market)), "market USDC liabilities are underfunded");
     }
 
     // The settlement counterpart of I3: a settlement must be well formed, unexpired and signed by the current

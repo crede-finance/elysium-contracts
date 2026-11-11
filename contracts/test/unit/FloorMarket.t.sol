@@ -159,6 +159,7 @@ contract FloorMarketTest is FloorFixture {
         _expectFillError(id, fill, IFloorMarket.AttestationExpired.selector);
 
         fill = _fill(id);
+        fill.quantity += 1;
         uint256 cutoff = vm.getBlockTimestamp() + _market.params().requestTimeout;
         vm.warp(cutoff);
         bytes32 digest = _deployment.attestor.fillDigest(fill);
