@@ -459,6 +459,9 @@ interface IFloorMarket {
     /// @return Account the owner proposed as the next hedge treasury; zero when there is no proposal.
     function pendingHedgeTreasury() external view returns (address);
 
+    /// @return Block height at which this market was created.
+    function deploymentBlock() external view returns (uint256);
+
     /// @return Divisor from `FloorMath.priceScale`, fixed at construction from both tokens' decimals.
     function priceScale() external view returns (uint256);
 

@@ -39,6 +39,8 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
     IHedgeAttestor public immutable attestor;
     /// @inheritdoc IFloorMarket
     uint256 public immutable priceScale;
+    /// @inheritdoc IFloorMarket
+    uint256 public immutable deploymentBlock;
 
     /// @inheritdoc IFloorMarket
     IMarketView public marketView;
@@ -84,6 +86,7 @@ contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
         require(address(collateral_) != address(asset), CollateralIsVaultAsset());
         require(underlying_ != bytes32(0), EmptyUnderlying());
         require(treasury_ != address(vault_) && treasury_ != address(this), InvalidHedgeTreasury(treasury_));
+        deploymentBlock = block.number;
         collateralToken = collateral_;
         usdc = asset;
         underlying = underlying_;
