@@ -12,7 +12,7 @@ P ?= ./...
 R ?=
 
 .PHONY: help setup build run-hedgekeeper run-relayer run-settlekeeper test test-race test-run test-pkg \
-        cover fmt fmt-check vet lint staticcheck vuln check tidy clean
+        bindings cover fmt fmt-check vet lint staticcheck vuln check tidy clean
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -23,6 +23,9 @@ setup: ## Download Go modules (go.mod toolchain line fetches go1.26.11 automatic
 build: ## Build all binaries into bin/
 	@mkdir -p $(BIN)
 	@for c in $(CMDS); do go build -o $(BIN)/$$c ./cmd/$$c || exit 1; done
+
+bindings: ## Regenerate Go bindings from Foundry artifacts (requires forge and jq)
+	sh internal/bindings/generate.sh
 
 run-hedgekeeper: ## Run the hedge keeper; needs FLOOR_KEEPER_CONFIG and key file paths in env
 	go run ./cmd/hedgekeeper
