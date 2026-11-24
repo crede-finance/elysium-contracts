@@ -68,15 +68,3 @@ func (book QuoteBook) load(path string) error {
 		book[key] = premium
 	}
 }
-
-func checkPut(spec PutSpec) error {
-	hour, minute, second := spec.Expiry.UTC().Clock()
-	if hour != 20 || minute != 0 || second != 0 || spec.Expiry.Nanosecond() != 0 {
-		return ErrExpiryNotListed
-	}
-	if spec.Underlying == "" || spec.Strike == nil || spec.Strike.Sign() <= 0 ||
-		spec.Quantity == nil || spec.Quantity.Sign() <= 0 {
-		return errors.New("invalid simulated put terms")
-	}
-	return nil
-}

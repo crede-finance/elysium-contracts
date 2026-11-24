@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"math/big"
 	"time"
+
+	"github.com/ethereum/go-ethereum/common"
 )
 
 // SimulatedVenueTag is the venue tag carried by every simulated fill, so that simulation stays visible on chain.
@@ -28,6 +30,9 @@ var ErrPurchasePending = errors.New("purchase pending")
 
 // ErrPurchaseUnfilled means the order has ended and executed no quantity.
 var ErrPurchaseUnfilled = errors.New("purchase ended without a fill")
+
+// ErrQuoteExpired means the quote expired before the venue accepted an order.
+var ErrQuoteExpired = errors.New("purchase quote expired before execution")
 
 // ErrExpiryNotListed is returned by Quote and Buy when the venue lists no option that expires at PutSpec.Expiry.
 //
@@ -65,6 +70,11 @@ func NewPurchaseID(chainID *big.Int, market [20]byte, requestID *big.Int) (Purch
 // SimulatedSettlementRef identifies one simulated purchase and its pinned settlement source.
 // The reference is lowercase hex for the raw purchase ID carried in the on-chain venueRef.
 func (id PurchaseID) SimulatedSettlementRef() string {
+	return id.Key()
+}
+
+// Key encodes the durable client order key.
+func (id PurchaseID) Key() string {
 	return hex.EncodeToString(id[:])
 }
 
@@ -86,6 +96,8 @@ type Quote struct {
 	ValidUntil time.Time
 	// Ref is the venue's quote id; empty when the venue has none.
 	Ref string
+	// SettlementRelay binds a simulated quote to its expiry relay, including CSV quotes.
+	SettlementRelay common.Address
 }
 
 // CheckPremium checks the quote against the same premium bounds as fundLoan.
@@ -103,8 +115,7 @@ func (q Quote) CheckPremium(principal, maxPremium *big.Int) error {
 	return nil
 }
 
-// ExecutionDeadline returns the exclusive deadline to pass to Buy. The keeper computes it
-// with the current time immediately before submission, after verifying on-chain eligibility.
+// ExecutionDeadline returns the exclusive deadline for this quote and funding window.
 func (q Quote) ExecutionDeadline(now, fundingCutoff time.Time) (time.Time, error) {
 	if q.ValidUntil.IsZero() || fundingCutoff.IsZero() {
 		return time.Time{}, errors.New("quote expiry and funding cutoff are required")
@@ -140,6 +151,8 @@ type Fill struct {
 	// Ref is the reference used for settlement lookup. Simulated fills always use the purchase-specific
 	// SimulatedSettlementRef. A live venue can share a reference across purchases with the same settlement.
 	Ref string
+	// SettlementRelay is the pinned source for a simulated execution.
+	SettlementRelay common.Address
 	// OptionType comes from the executed instrument. Missing or unrecognized types cannot back a loan.
 	OptionType OptionType
 	// Underlying, Strike and Expiry describe the executed option, in the same units as PutSpec.
@@ -154,6 +167,40 @@ type Fill struct {
 	// SettlementCredit is the finalized cash credit in USDC base units attributable to this execution.
 	// LookupPurchase populates it when the venue can confirm it. Nil means unconfirmed; zero is a confirmed zero credit.
 	SettlementCredit *big.Int
+}
+
+// AttestationIdentity is the on-chain encoding of a terminal venue execution.
+type AttestationIdentity struct {
+	Venue       [32]byte
+	Ref         [32]byte
+	ExecutionID [32]byte
+}
+
+// AttestationIdentity binds the venue's settlement reference and unique execution ID.
+// Canonical hex references preserve their raw bytes. Other references use a domain-separated hash.
+func (f Fill) AttestationIdentity() (AttestationIdentity, error) {
+	var result AttestationIdentity
+	if f.Venue == "" || len(f.Venue) > len(result.Venue) || f.Ref == "" || f.ExecutionID == "" {
+		return result, errors.New("execution venue, settlement reference or ID is invalid")
+	}
+	copy(result.Venue[:], f.Venue)
+	if raw, err := hex.DecodeString(f.Ref); err == nil && len(raw) == len(result.Ref) {
+		copy(result.Ref[:], raw)
+	} else {
+		result.Ref = sha256.Sum256([]byte("elysium/floor/venue-reference/v1/" + f.Ref))
+	}
+	result.ExecutionID = sha256.Sum256([]byte(f.ExecutionID))
+	return result, nil
+}
+
+// PurchaseIdentity applies venue-specific reference rules before encoding an execution.
+func (f Fill) PurchaseIdentity(id PurchaseID) (AttestationIdentity, error) {
+	if f.Venue == SimulatedVenueTag {
+		if err := validateSimulatedFill(id.SimulatedSettlementRef(), f); err != nil {
+			return AttestationIdentity{}, err
+		}
+	}
+	return f.AttestationIdentity()
 }
 
 // CheckCoverage verifies the executed put's terms and minimum coverage against the original purchase intent.
@@ -186,6 +233,8 @@ type Settlement struct {
 	// Price is the settlement price in USD per one whole collateral token, 1e18 fixed point.
 	Price     *big.Int
 	SettledAt time.Time
+	// VerifiedZero records affirmative venue evidence that the underlying settled at zero.
+	VerifiedZero bool
 }
 
 // HedgeVenue buys a put once and reports how it settled. It deliberately has no sell method: an option is
@@ -201,7 +250,9 @@ type Settlement struct {
 // After an ambiguous outcome the keeper calls LookupPurchase before considering a retry. Only an authoritative
 // ErrPurchaseNotFound permits retrying the same ID, subject to the request and quote still being eligible.
 // LookupPurchase remains available after either deadline to reconcile executions that may already exist.
-// ErrPurchasePending and transport errors require further reconciliation. ErrPurchaseUnfilled closes the
+// ErrQuoteExpired means no order was accepted for this quote. The keeper still reconciles the purchase
+// ID before issuing a fresh quote. ErrPurchasePending and transport errors require reconciliation too.
+// ErrPurchaseUnfilled closes the
 // intent without a purchase. Buy and LookupPurchase return the actual instrument type, terms and quantity
 // for any terminal purchase with an execution, including partial or mismatched fills.
 // LookupPurchase can enrich the same execution with verified terms or an execution-specific settlement credit
