@@ -5,11 +5,16 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 )
 
 type transactionFees struct {
 	Cap *big.Int
 	Tip *big.Int
+}
+
+func feesOf(signed *types.Transaction) transactionFees {
+	return transactionFees{Cap: signed.GasFeeCap(), Tip: signed.GasTipCap()}
 }
 
 // DefaultRecoveryTipFloorWei keeps zero-tip transactions replaceable.
