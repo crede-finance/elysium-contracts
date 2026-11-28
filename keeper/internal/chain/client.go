@@ -262,6 +262,102 @@ func (c *Client) canAttest(ctx context.Context, at *types.Header) (bool, error) 
 	return read(ctx, c, c.attestorBound, at, c.attestorABI.PackIsSigner(c.Signer), c.attestorABI.UnpackIsSigner)
 }
 
+func (c *Client) epoch(ctx context.Context, at *types.Header) (*big.Int, error) {
+	return read(ctx, c, c.attestorBound, at, c.attestorABI.PackSignerSetEpoch(), c.attestorABI.UnpackSignerSetEpoch)
+}
+
+func (c *Client) sign(digest [32]byte) ([][]byte, error) {
+	if c.signerKey == nil {
+		return nil, errors.New("attestor key is unavailable")
+	}
+	sig, err := crypto.Sign(digest[:], c.signerKey)
+	if err != nil {
+		return nil, fmt.Errorf("sign attestation digest: %w", err)
+	}
+	sig[64] += 27 // Solidity ECDSA expects v = 27 or 28.
+	return [][]byte{sig}, nil
+}
+
+// Fund signs the verified execution and submits permissionless funding.
+func (c *Client) Fund(ctx context.Context, head *types.Header, fill bindings.IHedgeAttestorFill) error {
+	epoch, err := c.epoch(ctx, head)
+	if err != nil {
+		return err
+	}
+	fill.SignerSetEpoch = epoch
+	signatures, err := c.sign(c.attestationDigest(fillTypeHash, c.attestorABI.PackFillDigest(fill)))
+	if err != nil {
+		return err
+	}
+	return c.send(ctx, c.txKey, c.Market, c.marketABI.PackFundLoan(fill.RequestId, fill, signatures))
+}
+
+// Reject releases a reservation using the current attestor signer's account.
+func (c *Client) Reject(ctx context.Context, id *big.Int) error {
+	// rejectRequest authorizes the signer as msg.sender, unlike fundLoan.
+	return c.send(ctx, c.signerKey, c.Market, c.marketABI.PackRejectRequest(id))
+}
+
+// Cancel releases the reservation for a timed-out request.
+func (c *Client) Cancel(ctx context.Context, id *big.Int) error {
+	return c.send(ctx, c.txKey, c.Market, c.marketABI.PackCancelRequest(id))
+}
+
+// StartAuction submits a permissionless default auction.
+func (c *Client) StartAuction(ctx context.Context, id *big.Int) error {
+	return c.send(ctx, c.txKey, c.Market, c.marketABI.PackStartAuction(id))
+}
+
+// Resolve closes a sold defaulted lot.
+func (c *Client) Resolve(ctx context.Context, id *big.Int) error {
+	return c.send(ctx, c.txKey, c.Market, c.marketABI.PackResolve(id))
+}
+
+// Settle approves the payoff when needed and submits the signed expiry observation.
+func (c *Client) Settle(ctx context.Context, head *types.Header, settlement bindings.IHedgeAttestorSettlement, payoff *big.Int) error {
+	ok, err := c.canAttest(ctx, head)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("settlement attestor signer or threshold is unavailable")
+	}
+	if payoff.Sign() > 0 {
+		treasury, err := read(ctx, c, c.marketBound, head, c.marketABI.PackHedgeTreasury(), c.marketABI.UnpackHedgeTreasury)
+		if err != nil {
+			return err
+		}
+		balance, err := read(ctx, c, c.tokenBound, head, c.tokenABI.PackBalanceOf(treasury), c.tokenABI.UnpackBalanceOf)
+		if err != nil {
+			return fmt.Errorf("read hedge treasury USDC balance: %w", err)
+		}
+		if balance.Cmp(payoff) < 0 {
+			return errors.New("hedge treasury has insufficient USDC for payoff")
+		}
+		allowance, err := read(ctx, c, c.tokenBound, head, c.tokenABI.PackAllowance(treasury, c.Market), c.tokenABI.UnpackAllowance)
+		if err != nil {
+			return err
+		}
+		if allowance.Cmp(payoff) < 0 {
+			if treasury != c.Sender {
+				return errors.New("payoff needs an allowance from the current hedge treasury")
+			}
+			// The allowance is confirmed in chain state on a later pass before signing or settling.
+			return c.sendAction(ctx, c.txKey, c.tokenAddress, c.tokenABI.PackApprove(c.Market, payoff),
+				&payoffApproval{Market: c.Market, LoanID: settlement.LoanId, Payoff: payoff})
+		}
+	}
+	settlement.SignerSetEpoch, err = c.epoch(ctx, head)
+	if err != nil {
+		return err
+	}
+	signatures, err := c.sign(c.attestationDigest(settlementTypeHash, c.attestorABI.PackSettlementDigest(settlement)))
+	if err != nil {
+		return err
+	}
+	return c.send(ctx, c.txKey, c.Market, c.marketABI.PackSettleHedge(settlement.LoanId, settlement, signatures))
+}
+
 // BlockTime returns the UTC block time.
 func BlockTime(h *types.Header) time.Time { return UnixTime(h.Time) }
 
@@ -274,7 +370,15 @@ func UnixTime(seconds uint64) time.Time {
 }
 
 var (
-	domainTypeHash    = crypto.Keccak256Hash([]byte("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"))
-	domainNameHash    = crypto.Keccak256Hash([]byte("FloorHedgeAttestor"))
-	domainVersionHash = crypto.Keccak256Hash([]byte("1"))
+	domainTypeHash     = crypto.Keccak256Hash([]byte("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"))
+	domainNameHash     = crypto.Keccak256Hash([]byte("FloorHedgeAttestor"))
+	domainVersionHash  = crypto.Keccak256Hash([]byte("1"))
+	fillTypeHash       = crypto.Keccak256Hash([]byte("Fill(address market,uint256 requestId,bytes32 venue,bytes32 underlying,uint256 strike,uint64 expiry,uint256 quantity,uint256 premium,bytes32 venueRef,bytes32 executionId,uint64 validUntil,uint256 signerSetEpoch)"))
+	settlementTypeHash = crypto.Keccak256Hash([]byte("Settlement(address market,uint256 loanId,uint256 settlementPrice,uint64 settledAt,uint64 validUntil,uint256 signerSetEpoch)"))
 )
+
+func (c *Client) attestationDigest(typeHash common.Hash, staticTupleCall []byte) common.Hash {
+	// These structs contain only static ABI fields. The calldata after the selector is their EIP-712 field encoding.
+	structHash := crypto.Keccak256Hash(typeHash[:], staticTupleCall[4:])
+	return crypto.Keccak256Hash([]byte{0x19, 0x01}, c.domain[:], structHash[:])
+}

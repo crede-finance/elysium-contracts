@@ -11,8 +11,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/ethclient"
-	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/crede-finance/elysium-contracts/keeper/internal/store"
 )
@@ -184,20 +182,4 @@ func (c *Client) verifyLegacyScope(ctx context.Context, scope string) (bool, err
 		return false, errors.New("legacy keeper state mixes canonical and noncanonical request origins")
 	}
 	return true, nil
-}
-
-func revertData(err error) ([]byte, bool) {
-	if data, ok := ethclient.RevertErrorData(err); ok {
-		return data, true
-	}
-	// Some providers attach revert data to a server error such as -32000.
-	var dataErr rpc.DataError
-	if errors.As(err, &dataErr) {
-		if raw, ok := dataErr.ErrorData().(string); ok {
-			if data, decodeErr := hexutil.Decode(raw); decodeErr == nil && len(data) >= 4 && (len(data)-4)%32 == 0 {
-				return data, true
-			}
-		}
-	}
-	return nil, false
 }

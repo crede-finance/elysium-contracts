@@ -166,6 +166,31 @@ func (c *Client) ReadMark(ctx context.Context, relay common.Address, ticker [32]
 	return mark, err
 }
 
+// PostMark submits a mark to an allow-listed testnet relay.
+func (c *Client) PostMark(ctx context.Context, relay common.Address, mark bindings.IMarketViewMark) error {
+	return c.send(ctx, c.txKey, relay, c.relayABI.PackPostMark(c.Ticker, mark.Price, mark.CoreBlock, mark.CoreTimestamp))
+}
+
+// PostSimulatedMark asks the testnet relay to stamp the heartbeat at inclusion.
+func (c *Client) PostSimulatedMark(ctx context.Context, relay common.Address, price *big.Int) error {
+	err := c.PostMark(ctx, relay, bindings.IMarketViewMark{Price: price})
+	// Older pinned relays reject the simulated timestamp sentinel. Use an
+	// observed canonical block timestamp when one is available for them.
+	data, ok := revertData(err)
+	if !ok || len(data) != 68 || !bytes.HasPrefix(data, markNotNewerSelector) ||
+		new(big.Int).SetBytes(data[4:36]).Sign() != 0 {
+		return err
+	}
+	head, err := c.Head(ctx)
+	if err != nil {
+		return err
+	}
+	if new(big.Int).SetUint64(head.Time).Cmp(new(big.Int).SetBytes(data[36:])) <= 0 {
+		return nil
+	}
+	return c.PostMark(ctx, relay, bindings.IMarketViewMark{Price: price, CoreTimestamp: head.Time})
+}
+
 // Spot supplies a fresh mark for simulated quotes.
 func (c *Client) Spot(ctx context.Context, relay common.Address, underlying string) (*big.Int, error) {
 	head, err := c.Head(ctx)
