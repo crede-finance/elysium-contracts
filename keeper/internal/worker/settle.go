@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/core/types"
+
+	"github.com/crede-finance/elysium-contracts/keeper/internal/venue"
 )
 
 const maxHostLead = 60
@@ -26,6 +28,10 @@ func nonnegativeSeconds(seconds int64) uint64 {
 		return 0
 	}
 	return uint64(seconds)
+}
+
+func validSettlementPrice(s venue.Settlement) bool {
+	return validUint(s.Price) && (s.Price.Sign() > 0 || s.VerifiedZero)
 }
 
 func validUint(n *big.Int) bool { return n != nil && n.Sign() >= 0 && n.BitLen() <= 256 }
