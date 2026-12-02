@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -215,7 +216,58 @@ func (e *WorkFailures) Error() string {
 	return fmt.Sprintf("%d request actions failed", e.Count)
 }
 
+func runRequests(ctx context.Context, source Requests, market MarketReader, logger *slog.Logger, kind workKind,
+	handle func(context.Context, *types.Header, chain.RequestEvent) error,
+) error {
+	if err := chain.VerifyRequestHistory(ctx, source.Store, source.Scope, market); err != nil {
+		return fmt.Errorf("open finalized request pass: %w", err)
+	}
+	finalized, err := market.Finalized(ctx)
+	if err != nil {
+		return fmt.Errorf("open finalized request pass: %w", err)
+	}
+	discoveryErr := source.index(ctx, market, finalized)
+	if errors.Is(discoveryErr, chain.ErrRequestHistory) {
+		return discoveryErr
+	}
+	events, err := store.Each[chain.RequestEvent](ctx, source.Store, source.workBucket(kind))
+	if err != nil {
+		return errors.Join(discoveryErr, fmt.Errorf("read %s work queue: %w", kind, err))
+	}
+	workFailures := &WorkFailures{}
+	var halted error
+	for _, event := range events {
+		if err := ctx.Err(); err != nil {
+			halted = fmt.Errorf("stop finalized request pass: %w", err)
+			break
+		}
+		if err := handle(ctx, finalized, event); err != nil && !chain.OnlyTxPending(err) {
+			workFailures.Count++
+			logger.WarnContext(ctx, "request action will retry", "request", event.ID.String(), "error", err)
+		}
+	}
+	if workFailures.Count != 0 {
+		return errors.Join(discoveryErr, halted, workFailures)
+	}
+	return errors.Join(discoveryErr, halted)
+}
+
+func checkOrigin(ctx context.Context, reader MarketReader, head *types.Header, event chain.RequestEvent) error {
+	canonical, err := reader.Canonical(ctx, head, event)
+	if err != nil {
+		return fmt.Errorf("verify request origin: %w", err)
+	}
+	if !canonical {
+		return fmt.Errorf("request %s is outside canonical finalized history", event.ID)
+	}
+	return nil
+}
+
 func sameRequestOrigin(a, b chain.RequestEvent) bool {
 	return a.ID != nil && b.ID != nil && a.ID.Cmp(b.ID) == 0 &&
 		a.BlockNumber == b.BlockNumber && a.BlockHash == b.BlockHash && a.LogIndex == b.LogIndex
+}
+
+func terminalRequest(status uint8) bool {
+	return status == chain.RequestFunded || status == chain.RequestRejected || status == chain.RequestCancelled
 }

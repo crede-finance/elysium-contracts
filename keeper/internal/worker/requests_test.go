@@ -21,7 +21,7 @@ func TestRequestPassCatchesUpAcrossIndexAndWorkPages(t *testing.T) {
 	r := Requests{Store: store.New(filepath.Join(t.TempDir(), "floor.bolt")), Scope: "fixture", Deployment: 1}
 	last := uint64(2*chain.ScanBlocks + 10)
 	head := &types.Header{Number: new(big.Int).SetUint64(last)}
-	reader := &requestPageReader{MarketReader: &hedgeMarket{finalized: head}}
+	reader := &requestPageReader{HedgeChain: &hedgeMarket{finalized: head}}
 	if err := r.index(ctx, reader, head); err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,7 @@ func TestEarlierScanEnqueuesNewLowerIDsAndPreservesCompletedWork(t *testing.T) {
 	ctx := t.Context()
 	r := Requests{Store: store.New(filepath.Join(t.TempDir(), "floor.bolt")), Scope: "legacy", Deployment: 4}
 	head := &types.Header{Number: big.NewInt(5)}
-	reader := &requestPageReader{MarketReader: &hedgeMarket{finalized: head}}
+	reader := &requestPageReader{HedgeChain: &hedgeMarket{finalized: head}}
 	if err := r.index(ctx, reader, head); err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestIndexRefusesBlockLookupThatDisagreesWithFinalizedTip(t *testing.T) {
 			r := Requests{Store: store.New(filepath.Join(t.TempDir(), "floor.bolt")), Scope: "fixture", Deployment: 1}
 			head := &types.Header{Number: big.NewInt(5)}
 			reader := &differentTipReader{
-				requestPageReader: &requestPageReader{MarketReader: &hedgeMarket{finalized: head}},
+				requestPageReader: &requestPageReader{HedgeChain: &hedgeMarket{finalized: head}},
 				beforeLogs:        stage == "before-log-query",
 			}
 			if err := r.index(ctx, reader, head); !errors.Is(err, chain.ErrRequestHistory) {
@@ -109,7 +109,7 @@ func (r *differentTipReader) BlockHash(ctx context.Context, block uint64) (commo
 }
 
 type requestPageReader struct {
-	MarketReader
+	HedgeChain
 	pages   int
 	through uint64
 }
