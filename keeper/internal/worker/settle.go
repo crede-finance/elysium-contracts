@@ -8,8 +8,13 @@ import (
 
 	"github.com/ethereum/go-ethereum/core/types"
 
+	"github.com/crede-finance/elysium-contracts/keeper/internal/chain"
 	"github.com/crede-finance/elysium-contracts/keeper/internal/venue"
 )
+
+func finishedLoan(status uint8) bool {
+	return status == chain.LoanRepaid || status == chain.LoanResolved
+}
 
 const maxHostLead = 60
 

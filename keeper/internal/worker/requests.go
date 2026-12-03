@@ -217,7 +217,7 @@ func (e *WorkFailures) Error() string {
 }
 
 func runRequests(ctx context.Context, source Requests, market MarketReader, logger *slog.Logger, kind workKind,
-	handle func(context.Context, *types.Header, chain.RequestEvent) error,
+	chainID *big.Int, marketAddress common.Address, handle func(context.Context, *types.Header, chain.RequestEvent) error,
 ) error {
 	if err := chain.VerifyRequestHistory(ctx, source.Store, source.Scope, market); err != nil {
 		return fmt.Errorf("open finalized request pass: %w", err)
@@ -230,9 +230,13 @@ func runRequests(ctx context.Context, source Requests, market MarketReader, logg
 	if errors.Is(discoveryErr, chain.ErrRequestHistory) {
 		return discoveryErr
 	}
+	populationErr := source.reconcileLegacyWork(ctx, market, finalized, chainID, marketAddress)
+	if errors.Is(populationErr, chain.ErrRequestHistory) {
+		return populationErr
+	}
 	events, err := store.Each[chain.RequestEvent](ctx, source.Store, source.workBucket(kind))
 	if err != nil {
-		return errors.Join(discoveryErr, fmt.Errorf("read %s work queue: %w", kind, err))
+		return errors.Join(discoveryErr, populationErr, fmt.Errorf("read %s work queue: %w", kind, err))
 	}
 	workFailures := &WorkFailures{}
 	var halted error
@@ -247,9 +251,9 @@ func runRequests(ctx context.Context, source Requests, market MarketReader, logg
 		}
 	}
 	if workFailures.Count != 0 {
-		return errors.Join(discoveryErr, halted, workFailures)
+		return errors.Join(discoveryErr, populationErr, halted, workFailures)
 	}
-	return errors.Join(discoveryErr, halted)
+	return errors.Join(discoveryErr, populationErr, halted)
 }
 
 func checkOrigin(ctx context.Context, reader MarketReader, head *types.Header, event chain.RequestEvent) error {

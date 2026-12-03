@@ -79,7 +79,7 @@ type Hedge struct {
 
 // Run processes one pass over finalized requests and treasury positions.
 func (h Hedge) Run(ctx context.Context) error {
-	return runRequests(ctx, h.Requests, h.Chain, h.Logger, hedgeWork, h.handle)
+	return runRequests(ctx, h.Requests, h.Chain, h.Logger, hedgeWork, h.ChainID, h.Market, h.handle)
 }
 
 func (r Requests) purchaseBucket() string { return "hedge-purchases/" + r.Scope }
