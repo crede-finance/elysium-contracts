@@ -230,10 +230,18 @@ func runRequests(ctx context.Context, source Requests, market MarketReader, logg
 	if errors.Is(discoveryErr, chain.ErrRequestHistory) {
 		return discoveryErr
 	}
+	var upgradeErr error
+	if kind == hedgeWork {
+		upgradeErr = source.upgradeFundedPurchases(ctx, market, finalized, chainID, marketAddress)
+		if errors.Is(upgradeErr, chain.ErrRequestHistory) {
+			return upgradeErr
+		}
+	}
 	populationErr := source.reconcileLegacyWork(ctx, market, finalized, chainID, marketAddress)
 	if errors.Is(populationErr, chain.ErrRequestHistory) {
 		return populationErr
 	}
+	populationErr = errors.Join(upgradeErr, populationErr)
 	events, err := store.Each[chain.RequestEvent](ctx, source.Store, source.workBucket(kind))
 	if err != nil {
 		return errors.Join(discoveryErr, populationErr, fmt.Errorf("read %s work queue: %w", kind, err))

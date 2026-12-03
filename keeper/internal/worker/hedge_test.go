@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -191,6 +192,180 @@ func TestUnfundableExecutionIsRejectedWhilePausedAndSettlesToTreasury(t *testing
 			}
 		})
 	}
+}
+
+func TestSavedFundedPurchaseCannotRetireReusedRequestID(t *testing.T) {
+	t.Parallel()
+	h, market, trade, event, _ := hedgeFixture(t)
+	ctx := t.Context()
+	id, err := venue.NewPurchaseID(h.ChainID, h.Market, event.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := event
+	old.BlockHash = common.Hash{99}
+	stale := Purchase{ID: id, Origin: old, Venue: h.VenueTag, Account: h.Account, Status: purchaseFunded}
+	if err := h.Store.Update(ctx, func(tx store.Tx) error {
+		if err := tx.Put(h.bucket(), id.Key(), stale); err != nil {
+			return fmt.Errorf("seed retired purchase: %w", err)
+		}
+		return tx.Put(h.workBucket(hedgeWork), requestKey(event), event)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.handle(ctx, market.finalized, event); err == nil {
+		t.Fatal("a different request origin reused the saved funded purchase")
+	}
+	if _, found, err := store.Read[chain.RequestEvent](ctx, h.Store, h.workBucket(hedgeWork), requestKey(event)); err != nil || !found {
+		t.Fatalf("new request was removed: found=%t err=%v", found, err)
+	}
+	if trade.buys != 0 {
+		t.Fatalf("unexpected venue orders: %d", trade.buys)
+	}
+}
+
+// A venue fill remains recoverable until the finalized funding event proves it was used.
+func TestUpgradeRestoresRetiredFundedPurchases(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		state uint8
+		want  string
+		funds int
+	}{
+		{"pending", chain.RequestPending, "", 1},
+		{"cancelled", chain.RequestCancelled, purchaseTreasury, 0},
+		{"rejected", chain.RequestRejected, purchaseTreasury, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, market, trade, event, _ := hedgeFixture(t)
+			ctx := t.Context()
+			p := seedRetiredFundedPurchase(t, h, market, event)
+			market.request.Status = tc.state
+			market.funds, trade.buys = 0, 0
+			if err := h.Run(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got := lookupIntent(t, h, event)
+			if got.Status != tc.want || got.Fill == nil || got.Fill.ExecutionID != p.Fill.ExecutionID {
+				t.Fatalf("upgraded purchase status = %q, fill = %+v", got.Status, got.Fill)
+			}
+			work, err := store.Each[chain.RequestEvent](ctx, h.Store, h.workBucket(hedgeWork))
+			if err != nil || len(work) != 1 || !sameRequestOrigin(work[0], event) {
+				t.Fatalf("recoverable purchase not queued: %+v, %v", work, err)
+			}
+			if market.funds != tc.funds || trade.buys != 0 {
+				t.Fatalf("funding calls = %d, new buys = %d", market.funds, trade.buys)
+			}
+			_, settleQueued, err := store.Read[chain.RequestEvent](ctx, h.Store, h.workBucket(settleWork), requestKey(event))
+			if err != nil || settleQueued != (tc.state == chain.RequestPending) {
+				t.Fatalf("settlement queued = %t, err = %v", settleQueued, err)
+			}
+		})
+	}
+}
+
+func TestHedgeChecksSavedFundedExecutionBeforeRetiringWork(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		replace bool
+		want    string
+	}{
+		{"matching", false, purchaseFunded},
+		{"replacement", true, purchaseTreasury},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, market, _, event, _ := hedgeFixture(t)
+			ctx := t.Context()
+			p := seedRetiredFundedPurchase(t, h, market, event)
+			setFinalizedFunding(t, market, p, tc.replace)
+			market.loan = &bindings.IFloorMarketLoan{Status: chain.LoanActive}
+			if err := h.Store.Update(ctx, func(tx store.Tx) error {
+				return tx.Put(h.workBucket(hedgeWork), requestKey(event), event)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.handle(ctx, market.finalized, event); err != nil {
+				t.Fatal(err)
+			}
+			got := lookupIntent(t, h, event)
+			if market.fundedReads != 1 || got.Status != tc.want {
+				t.Fatalf("funding reads = %d, status = %q, want %q", market.fundedReads, got.Status, tc.want)
+			}
+			_, queued, err := store.Read[chain.RequestEvent](ctx, h.Store, h.workBucket(hedgeWork), requestKey(event))
+			if err != nil || queued != tc.replace {
+				t.Fatalf("queued = %t, err = %v", queued, err)
+			}
+			work, settleQueued, err := store.Read[chain.RequestEvent](ctx, h.Store, h.workBucket(settleWork), requestKey(event))
+			if err != nil || !settleQueued || !sameRequestOrigin(work, event) {
+				t.Fatalf("settlement work after hedge recovery: queued = %t, work = %+v, err = %v", settleQueued, work, err)
+			}
+		})
+	}
+}
+
+func TestFundedPurchaseUpgradeRetriesMissingFundingEvidence(t *testing.T) {
+	t.Parallel()
+	h, market, _, event, _ := hedgeFixture(t)
+	ctx := t.Context()
+	p := seedRetiredFundedPurchase(t, h, market, event)
+	market.request.Status = chain.RequestFunded
+	missing := errors.New("funding event temporarily unavailable")
+	market.fundedErr = missing
+	if err := h.UpgradeState(ctx, market, h.ChainID, h.Market); !errors.Is(err, missing) {
+		t.Fatalf("upgrade accepted missing evidence: %v", err)
+	}
+	if _, found, err := store.Read[fundedPurchaseUpgrade](ctx, h.Store, store.FundedPurchaseUpgradeBucket, h.Scope); err != nil || found {
+		t.Fatalf("upgrade advanced without evidence: found = %t, err = %v", found, err)
+	}
+	market.fundedErr = nil
+	setFinalizedFunding(t, market, p, false)
+	market.loan = &bindings.IFloorMarketLoan{Status: chain.LoanRepaid, HedgeSettled: true}
+	for range 2 {
+		if err := h.UpgradeState(ctx, market, h.ChainID, h.Market); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := lookupIntent(t, h, event); got.Status != purchaseFunded || market.fundedReads != 2 {
+		t.Fatalf("confirmed funding was changed or rechecked after upgrade: status = %q, reads = %d", got.Status, market.fundedReads)
+	}
+	if _, found, err := store.Read[chain.RequestEvent](ctx, h.Store, h.workBucket(hedgeWork), requestKey(event)); err != nil || found {
+		t.Fatalf("completed work was restored: found = %t, err = %v", found, err)
+	}
+}
+
+func seedRetiredFundedPurchase(t *testing.T, h Hedge, market *hedgeMarket, event chain.RequestEvent) Purchase {
+	t.Helper()
+	ctx := t.Context()
+	if err := h.handle(ctx, market.finalized, event); err != nil {
+		t.Fatal(err)
+	}
+	p := lookupIntent(t, h, event)
+	if p.Fill == nil {
+		t.Fatal("fixture did not record a fill")
+	}
+	p.Status = purchaseFunded
+	if err := h.Store.Update(ctx, func(tx store.Tx) error {
+		if err := h.indexRequest(tx, event); err != nil {
+			return err
+		}
+		if err := tx.Delete(h.workBucket(hedgeWork), requestKey(event)); err != nil {
+			return fmt.Errorf("retire legacy hedge work: %w", err)
+		}
+		if err := tx.Delete(h.workBucket(settleWork), requestKey(event)); err != nil {
+			return fmt.Errorf("retire legacy settlement work: %w", err)
+		}
+		if err := tx.Put(store.RequestReconciliationCursorBucket, h.Scope, requestKey(event)); err != nil {
+			return fmt.Errorf("seed legacy reconciliation cursor: %w", err)
+		}
+		return tx.Put(h.bucket(), p.ID.Key(), p)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 func TestHedgeDoesNotBuyWhileHostClockPreventsSigning(t *testing.T) {

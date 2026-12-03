@@ -104,6 +104,23 @@ func (h Hedge) handle(ctx context.Context, finalized *types.Header, event chain.
 		return errors.New("purchase origin, venue or account differs from the persisted intent")
 	}
 	finalRequest, stateErr := h.Chain.Request(ctx, finalized, event.ID)
+	if p.Status == purchaseFunded {
+		if stateErr != nil {
+			return fmt.Errorf("read finalized request for saved funding: %w", stateErr)
+		}
+		if p.Fill == nil {
+			p, _, err = h.lookup(ctx, p)
+			if err != nil {
+				return err
+			}
+		}
+		if p.Status == purchaseFunded {
+			p, err = h.reconcileSavedFunding(ctx, finalized, finalRequest, p)
+			if err != nil {
+				return err
+			}
+		}
+	}
 
 	var absentAt time.Time
 	var lookupErr error
@@ -127,7 +144,7 @@ func (h Hedge) handle(ctx context.Context, finalized *types.Header, event chain.
 			}
 			return h.recoverTreasury(ctx, p, chain.BlockTime(head))
 		case purchaseFunded:
-			return h.complete(ctx, hedgeWork, event)
+			return h.retireFundedPurchase(ctx, p)
 		case purchaseClosed:
 			return h.complete(ctx, hedgeWork, event)
 		case purchaseUnfilled:
