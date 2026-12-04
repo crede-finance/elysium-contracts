@@ -702,6 +702,46 @@ func TestTreasuryAccountingWhileCancelPending(t *testing.T) {
 	}
 }
 
+func TestTerminalRequestsLeaveEachWorkQueue(t *testing.T) {
+	t.Parallel()
+	h, market, _, first, _ := hedgeFixture(t)
+	second := first
+	second.ID = big.NewInt(2)
+	market.request.Status = chain.RequestCancelled
+	market.events = []chain.RequestEvent{first, second}
+	s := Settle{Requests: h.Requests, Chain: readOnlySettlementMarket{market}, ChainID: h.ChainID, Market: h.Market, Logger: h.Logger}
+	for range 2 {
+		if err := h.Run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if want := 4; market.requestReads != want {
+		t.Fatalf("finalized cancellations were reread: got %d request reads, want %d", market.requestReads, want)
+	}
+	audit, err := store.Each[chain.RequestEvent](t.Context(), h.Store, "finalized-requests/"+h.Scope)
+	if err != nil || len(audit) != 2 {
+		t.Fatalf("finalized audit history lost: %v, %v", audit, err)
+	}
+}
+
+type readOnlySettlementMarket struct{ *hedgeMarket }
+
+func (readOnlySettlementMarket) Loan(context.Context, *types.Header, *big.Int) (bindings.IFloorMarketLoan, error) {
+	panic("unexpected loan read")
+}
+func (readOnlySettlementMarket) Settle(context.Context, *types.Header, bindings.IHedgeAttestorSettlement, *big.Int) error {
+	panic("unexpected settlement")
+}
+func (readOnlySettlementMarket) StartAuction(context.Context, *big.Int) error {
+	panic("unexpected auction")
+}
+func (readOnlySettlementMarket) Resolve(context.Context, *big.Int) error {
+	panic("unexpected resolve")
+}
+
 func TestLegacyUnfilledRecordCanRecoverTreasuryExecution(t *testing.T) {
 	t.Parallel()
 	h, market, trade, event, now := hedgeFixture(t)
@@ -742,6 +782,64 @@ func TestConfirmedAbsenceAfterDeadlineAllowsFreshQuote(t *testing.T) {
 	p := lookupIntent(t, h, event)
 	if len(p.Attempts) != 2 || p.Fill == nil || p.Fill.Premium.Cmp(trade.premium) != 0 {
 		t.Fatalf("fresh quote not recorded after post-deadline lookup: %+v", p)
+	}
+}
+
+func TestWorkQueuesBackfillExistingCursor(t *testing.T) {
+	t.Parallel()
+	h, market, _, event, _ := hedgeFixture(t)
+	ctx := t.Context()
+	if err := h.Store.Update(ctx, func(tx store.Tx) error {
+		if err := tx.Put(h.auditBucket(), requestKey(event), event); err != nil {
+			return fmt.Errorf("seed legacy audit record: %w", err)
+		}
+		return tx.Put("request-cursors", h.Scope, market.finalized.Number.Uint64()+1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	market.request.Status = chain.RequestRejected
+	s := Settle{Requests: h.Requests, Chain: readOnlySettlementMarket{market}, ChainID: h.ChainID, Market: h.Market, Logger: h.Logger}
+	for range 2 {
+		if err := s.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if market.requestReads != 1 {
+		t.Fatalf("expected one reconciliation read for the completed legacy request, got %d", market.requestReads)
+	}
+}
+
+func TestBothQueuesPickUpAnOlderKeepersAuditWrite(t *testing.T) {
+	t.Parallel()
+	h, market, _, event, _ := hedgeFixture(t)
+	ctx := t.Context()
+	market.request.Status = chain.RequestRejected
+	s := Settle{Requests: h.Requests, Chain: readOnlySettlementMarket{market}, ChainID: h.ChainID, Market: h.Market, Logger: h.Logger}
+	if err := h.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// An older keeper only writes finalized audit records and the shared discovery cursor.
+	if err := h.Store.Update(ctx, func(tx store.Tx) error {
+		if err := tx.Put(h.auditBucket(), requestKey(event), event); err != nil {
+			return fmt.Errorf("store older keeper audit entry: %w", err)
+		}
+		return tx.Put("request-cursors", h.Scope, market.finalized.Number.Uint64()+1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := h.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Run(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if market.requestReads != 1 {
+		t.Fatalf("legacy terminal audit should be reconciled once without reopening work, got %d reads", market.requestReads)
 	}
 }
 
