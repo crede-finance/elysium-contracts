@@ -12,7 +12,7 @@ P ?= ./...
 R ?=
 
 .PHONY: help setup build run-hedgekeeper run-relayer run-settlekeeper test test-race test-run test-pkg \
-        bindings cover fmt fmt-check vet lint staticcheck vuln check tidy clean
+        bindings integration cover fmt fmt-check vet lint staticcheck vuln check tidy clean
 
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -26,6 +26,10 @@ build: ## Build all binaries into bin/
 
 bindings: ## Regenerate Go bindings from Foundry artifacts (requires forge and jq)
 	sh internal/bindings/generate.sh
+
+integration: ## Run the keeper lifecycle and crash-recovery tests against local Anvil
+	cd ../contracts && forge build --skip test --skip script
+	go test -race -tags integration -count=1 ./internal/command
 
 run-hedgekeeper: ## Run the hedge keeper; needs FLOOR_KEEPER_CONFIG and key file paths in env
 	go run ./cmd/hedgekeeper
