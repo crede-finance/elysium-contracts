@@ -7,6 +7,7 @@ toolchain go1.26.11
 require (
 	github.com/ethereum/go-ethereum v1.17.0
 	go.etcd.io/bbolt v1.4.2
+	go.yaml.in/yaml/v3 v3.0.6
 )
 
 require (

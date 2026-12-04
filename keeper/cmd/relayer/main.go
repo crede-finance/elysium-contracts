@@ -1,12 +1,12 @@
-// Command relayer is a placeholder for relaying market data.
+// Command relayer runs the Floor relayer service.
 package main
 
 import (
 	"os"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/buildinfo"
+	"github.com/crede-finance/elysium-contracts/keeper/internal/command"
 )
 
 func main() {
-	os.Exit(buildinfo.Run("relayer", os.Stderr))
+	os.Exit(command.Main("relayer"))
 }

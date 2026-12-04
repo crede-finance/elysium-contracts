@@ -1,12 +1,12 @@
-// Command settlekeeper is a placeholder for hedge settlement.
+// Command settlekeeper runs the Floor settlekeeper service.
 package main
 
 import (
 	"os"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/buildinfo"
+	"github.com/crede-finance/elysium-contracts/keeper/internal/command"
 )
 
 func main() {
-	os.Exit(buildinfo.Run("settlekeeper", os.Stderr))
+	os.Exit(command.Main("settlekeeper"))
 }

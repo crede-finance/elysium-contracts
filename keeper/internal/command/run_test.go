@@ -12,7 +12,28 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/crede-finance/elysium-contracts/keeper/internal/chain"
+	"github.com/crede-finance/elysium-contracts/keeper/internal/venue"
+	"github.com/crede-finance/elysium-contracts/keeper/internal/worker"
 )
+
+func TestOnlyHedgekeeperRequiresQuoteCSV(t *testing.T) {
+	t.Parallel()
+	cfg := config{QuoteCSVs: []string{filepath.Join(t.TempDir(), "missing.csv")},
+		MarkSource: "static", StaticPrice: "1000000000000000000"}
+	for _, role := range []string{"hedgekeeper", "settlekeeper", "relayer"} {
+		action, err := roleAction(cfg, role, &chain.Client{}, worker.Requests{}, venue.SimulatedVenue{},
+			slog.New(slog.DiscardHandler))
+		if role == "hedgekeeper" {
+			if err == nil {
+				t.Fatal("hedgekeeper accepted a missing quote CSV")
+			}
+		} else if err != nil || action == nil {
+			t.Fatalf("%s depends on the quote CSV: %v", role, err)
+		}
+	}
+}
 
 func TestRPCSecretsAreRedactedFromLogAttributes(t *testing.T) {
 	t.Parallel()

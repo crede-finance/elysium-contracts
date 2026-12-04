@@ -1,8 +1,11 @@
 package command
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -92,4 +95,23 @@ func (h *keeperHealth) handler() http.Handler {
 			h.workFailedTotal.Load(), h.workFailedLast.Load(), ready)
 	})
 	return mux
+}
+
+func startObservability(ctx context.Context, cfg config, logger *slog.Logger) (*keeperHealth, func(), error) {
+	if cfg.Observability == "" {
+		return nil, func() {}, nil
+	}
+	health := &keeperHealth{maxSilence: max(3*cfg.PollInterval+cfg.RPCTimeout, 2*time.Minute)}
+	var listen net.ListenConfig
+	listener, err := listen.Listen(ctx, "tcp", cfg.Observability)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listen for keeper health and metrics: %w", err)
+	}
+	server := &http.Server{Handler: health.handler(), ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 5 * time.Second}
+	go func() {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("keeper health and metrics listener stopped", "error", err)
+		}
+	}()
+	return health, func() { _ = server.Close() }, nil
 }
