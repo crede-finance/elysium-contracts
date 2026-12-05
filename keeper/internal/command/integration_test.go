@@ -3,6 +3,7 @@
 package command
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -382,6 +383,67 @@ func TestAnvilDeploymentAnchorSurvivesScanCorrectionAndSeparatesReset(t *testing
 	}
 }
 
+func TestAnvilRejectsJournalReplayAfterPostDeploymentRollback(t *testing.T) {
+	f := startAnvil(t)
+	_, market, _ := f.deploy(t)
+	postFixtureMark(t, f, 100)
+	f.waitMark(t, priceUnits(100))
+	f.mine(t, 5)
+	if err := f.client.ResumeTransactions(f.ctx, false); err != nil {
+		t.Fatal(err)
+	}
+
+	var snapshot string
+	f.call(t, &snapshot, "evm_snapshot")
+	request := func(strike int64) *types.Receipt {
+		return f.send(t, f.borrower, f.market, market.PackRequestLoan(
+			priceUnits(1), priceUnits(strike), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	}
+	first := request(90)
+	f.mine(t, 5)
+	worker := worker.Hedge{
+		Requests: worker.Requests{Store: f.db, Scope: f.client.Scope, Deployment: f.client.Deployment},
+		Chain:    f.client, Market: f.market, ChainID: f.client.ChainID, Logger: slog.New(slog.DiscardHandler),
+	}
+	// Keep the event in the queue by making the finalized request ineligible for funding.
+	f.invoke(t, f.owner, f.market, "FloorMarket", "pause")
+	f.mine(t, 5)
+	if err := worker.Run(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	var result any
+	f.call(t, &result, "evm_setAutomine", false)
+	postFixtureMark(t, f, 99)
+	signed := fixtureSignedTransaction(t, f)
+
+	var reverted bool
+	f.call(t, &reverted, "evm_revert", snapshot)
+	if !reverted {
+		t.Fatal("could not restore the post-deployment snapshot")
+	}
+	f.call(t, &result, "anvil_dropAllTransactions")
+	f.call(t, &result, "evm_setAutomine", true)
+	second := request(89)
+	if first.BlockHash == second.BlockHash {
+		t.Fatal("fixture did not replace the request block")
+	}
+	f.mine(t, 20)
+	restarted := restartFixtureClient(t, f)
+	if err := restarted.VerifyDeployment(f.ctx); err != nil {
+		t.Fatalf("creation anchor changed during post-deployment rollback: %v", err)
+	}
+	if err := restarted.ResumeTransactions(f.ctx, false); !errors.Is(err, chain.ErrRequestHistory) {
+		t.Fatalf("journal replay should reject a replaced finalized scan: %v", err)
+	}
+	if _, err := f.rpc.TransactionReceipt(f.ctx, signed.Hash()); !errors.Is(err, ethereum.NotFound) {
+		t.Fatalf("journaled action reached a block after rollback: %v", err)
+	}
+	worker.Chain = restarted
+	if err := worker.Run(f.ctx); !errors.Is(err, chain.ErrRequestHistory) {
+		t.Fatalf("work pass should reject a replaced finalized scan: %v", err)
+	}
+}
+
 func TestAnvilFundingCacheFollowsReplacementFundingBlock(t *testing.T) {
 	f := startAnvil(t)
 	_, market, _ := f.deploy(t)
@@ -455,6 +517,125 @@ func TestAnvilFundingCacheFollowsReplacementFundingBlock(t *testing.T) {
 		if replacement.ExecutionId != [32]byte{2} || replacement.Raw.BlockHash == first.Raw.BlockHash {
 			t.Fatalf("reused reverted execution %+v", replacement.ExecutionId)
 		}
+	}
+}
+
+func TestAnvilSharedSenderVerifiesJournalOriginMarket(t *testing.T) {
+	f := startAnvil(t)
+	_, market, _ := f.deploy(t)
+	key, err := crypto.LoadECDSA(f.keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := *f
+	other.dir = t.TempDir()
+	other.deploy(t)
+	shared, err := chain.New(f.ctx, f.rpc, f.client.ChainID, other.market, other.client.Deployment,
+		time.Second, f.db, key, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	postFixtureMark(t, f, 100)
+	f.waitMark(t, priceUnits(100))
+	f.mine(t, 5)
+	if err := f.client.ResumeTransactions(f.ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	var snapshot string
+	f.call(t, &snapshot, "evm_snapshot")
+	f.send(t, f.borrower, f.market, market.PackRequestLoan(
+		priceUnits(1), priceUnits(90), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	f.invoke(t, f.owner, f.market, "FloorMarket", "pause")
+	f.mine(t, 5)
+	hedge := worker.Hedge{
+		Requests: worker.Requests{Store: f.db, Scope: f.client.Scope, Deployment: f.client.Deployment},
+		Chain:    f.client, Market: f.market, ChainID: f.client.ChainID, Logger: slog.New(slog.DiscardHandler),
+	}
+	if err := hedge.Run(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	var result any
+	f.call(t, &result, "evm_setAutomine", false)
+	postFixtureMark(t, f, 99)
+	signed := fixtureSignedTransaction(t, f)
+
+	// The shared sender can recover another market's journal on the same history.
+	f.call(t, &result, "anvil_dropAllTransactions")
+	if err := shared.ResumeTransactions(f.ctx, false); err != nil {
+		t.Fatalf("replay on canonical originating history: %v", err)
+	}
+	f.mine(t, 1)
+	if receipt, err := f.rpc.TransactionReceipt(f.ctx, signed.Hash()); err != nil || receipt.Status != types.ReceiptStatusSuccessful {
+		t.Fatalf("canonical journal action was not mined: %v", err)
+	}
+
+	var reverted bool
+	f.call(t, &reverted, "evm_revert", snapshot)
+	if !reverted {
+		t.Fatal("could not restore snapshot shared by both deployments")
+	}
+	f.call(t, &result, "anvil_dropAllTransactions")
+	f.call(t, &result, "evm_setAutomine", true)
+	f.mine(t, 20)
+	if err := f.client.VerifyDeployment(f.ctx); err != nil {
+		t.Fatalf("origin market creation was rolled back: %v", err)
+	}
+	if err := shared.VerifyDeployment(f.ctx); err != nil {
+		t.Fatalf("current market creation was rolled back: %v", err)
+	}
+	if err := shared.ResumeTransactions(f.ctx, false); !errors.Is(err, chain.ErrRequestHistory) {
+		t.Fatalf("expected journal origin history error: %v", err)
+	}
+	if got := fixtureSignedTransaction(t, f); got.Hash() != signed.Hash() {
+		t.Fatal("history mismatch changed the durable journal entry")
+	}
+	f.mine(t, 1)
+	if _, err := f.rpc.TransactionReceipt(f.ctx, signed.Hash()); !errors.Is(err, ethereum.NotFound) {
+		t.Fatalf("origin market journal was replayed after rollback: %v", err)
+	}
+}
+
+func TestAnvilQuarantinesUnanchoredLegacyJournal(t *testing.T) {
+	for _, format := range []string{"raw-only", "without-creation", "without-scope"} {
+		t.Run(format, func(t *testing.T) {
+			f := startAnvil(t)
+			f.deploy(t)
+			var result any
+			f.call(t, &result, "evm_setAutomine", false)
+			postFixtureMark(t, f, 100)
+			signed := fixtureSignedTransaction(t, f)
+			slot := fixtureTxSlot(t, f)
+			if err := f.db.Update(f.ctx, func(tx store.Tx) error {
+				var entry map[string]json.RawMessage
+				if _, err := tx.Get("pending-transactions", slot, &entry); err != nil {
+					return fmt.Errorf("read journal fixture: %w", err)
+				}
+				switch format {
+				case "raw-only":
+					return tx.Put("pending-transactions", slot, entry["Raw"])
+				case "without-creation":
+					delete(entry, "Deployment")
+				case "without-scope":
+					delete(entry, "Scope")
+				}
+				return tx.Put("pending-transactions", slot, entry)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			f.call(t, &result, "anvil_dropAllTransactions")
+			if err := restartFixtureClient(t, f).ResumeTransactions(f.ctx, false); err != nil {
+				t.Fatal(err)
+			}
+			f.mine(t, 1)
+			if _, err := f.rpc.TransactionReceipt(f.ctx, signed.Hash()); !errors.Is(err, ethereum.NotFound) {
+				t.Fatalf("unanchored bytes reached a block: %v", err)
+			}
+			entries, err := store.Each[struct{ Raw []byte }](f.ctx, f.db, "orphaned-transactions/pending-transactions")
+			want, encodeErr := signed.MarshalBinary()
+			if err != nil || encodeErr != nil || len(entries) != 1 || !bytes.Equal(entries[0].Raw, want) {
+				t.Fatalf("legacy signed bytes missing from quarantine: count=%d err=%v encodeErr=%v", len(entries), err, encodeErr)
+			}
+		})
 	}
 }
 
@@ -1042,6 +1223,202 @@ func priceUnits(n int64) *big.Int {
 	return new(big.Int).Mul(big.NewInt(n), big.NewInt(1_000_000_000_000_000_000))
 }
 
+func TestAnvilReplacesUnderpricedJournalEntry(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stale=%t", stale), func(t *testing.T) {
+			f := startAnvil(t)
+			f.deploy(t)
+			relay := bindings.NewRelayedView()
+			f.send(t, f.owner, f.relay, relay.PackSetRelayer(f.owner, true))
+			head, err := f.client.Head(f.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nonce, err := f.rpc.NonceAt(f.ctx, f.treasury, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result any
+			f.call(t, &result, "evm_setAutomine", false)
+			if err := f.client.PostMark(f.ctx, f.relay, bindings.IMarketViewMark{
+				Price: priceUnits(100), CoreTimestamp: head.Time,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			f.call(t, &result, "anvil_setNextBlockBaseFeePerGas", "0x174876e800")
+			f.mine(t, 1)
+			afterShock, err := f.rpc.NonceAt(f.ctx, f.treasury, nil)
+			if err != nil || afterShock != nonce {
+				t.Fatalf("fixture mined the old transaction: nonce=%d, err=%v", afterShock, err)
+			}
+			want := priceUnits(100)
+			if stale {
+				f.call(t, &result, "evm_setAutomine", true)
+				want = priceUnits(90)
+				f.send(t, f.owner, f.relay, relay.PackPostMark(f.client.Ticker, want, 0, head.Time+1))
+			}
+			// Resume from a fresh client and the same database.
+			cfgKey, err := crypto.LoadECDSA(f.keyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restarted, err := chain.New(f.ctx, f.rpc, f.client.ChainID, f.market, f.client.Deployment,
+				2*time.Second, f.db, cfgKey, cfgKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := restarted.ResumeTransactions(f.ctx, false); err != nil {
+				t.Fatalf("recover underpriced transaction: %v", err)
+			}
+			f.mine(t, 2)
+			f.waitMark(t, want)
+			if err := restarted.ResumeTransactions(f.ctx, false); err != nil {
+				t.Fatal(err)
+			}
+			includedNonce, err := f.rpc.NonceAt(f.ctx, f.treasury, nil)
+			if err != nil || includedNonce != nonce+1 {
+				t.Fatalf("same nonce was not released: before=%d after=%d err=%v", nonce, includedNonce, err)
+			}
+			next, err := restarted.Head(f.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := restarted.PostMark(f.ctx, f.relay, bindings.IMarketViewMark{
+				Price: priceUnits(85), CoreTimestamp: next.Time,
+			}); err != nil {
+				t.Fatalf("journal blocked the next action: %v", err)
+			}
+			f.mine(t, 2)
+			f.waitMark(t, priceUnits(85))
+		})
+	}
+}
+
+func TestAnvilRestoresRemovedPredecessor(t *testing.T) {
+	f := startAnvil(t)
+	f.deploy(t)
+	var snapshot string
+	f.call(t, &snapshot, "evm_snapshot")
+	postFixtureMark(t, f, 100)
+	f.waitMark(t, priceUnits(100))
+	if err := f.client.ResumeTransactions(f.ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	var result any
+	f.call(t, &result, "evm_setAutomine", false)
+	postFixtureMark(t, f, 90)
+	var reverted bool
+	f.call(t, &reverted, "evm_revert", snapshot)
+	if !reverted {
+		t.Fatal("revert fixture snapshot")
+	}
+	f.call(t, &result, "anvil_dropAllTransactions")
+	nonce, err := f.rpc.PendingNonceAt(f.ctx, f.treasury)
+	if err != nil || nonce != 0 {
+		t.Fatalf("fixture did not remove both transactions: nonce=%d err=%v", nonce, err)
+	}
+	restarted := restartFixtureClient(t, f)
+	for range 3 {
+		err := restarted.ResumeTransactions(f.ctx, false)
+		if err != nil && !errors.Is(err, chain.ErrTxPending) {
+			t.Fatal(err)
+		}
+		f.mine(t, 1)
+	}
+	f.waitMark(t, priceUnits(90))
+	nonce, err = f.rpc.NonceAt(f.ctx, f.treasury, nil)
+	if err != nil || nonce != 2 {
+		t.Fatalf("journal failed to restore both nonces: nonce=%d err=%v", nonce, err)
+	}
+	f.mine(t, 5)
+	// One pass archives the successor. Another prunes it once its nonce is finalized.
+	for range 2 {
+		if err := restarted.ResumeTransactions(f.ctx, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	archive := "unfinalized-transactions/" + fixtureTxSlot(t, f)
+	if err := f.db.View(f.ctx, func(tx store.Tx) error {
+		if last := tx.LastKey(archive); last != "" {
+			return fmt.Errorf("finalized transaction remained in the journal at %s", last)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAnvilRebroadcastsAffordableOriginal(t *testing.T) {
+	for _, proposed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rejected_proposal=%t", proposed), func(t *testing.T) {
+			testAffordableOriginal(t, proposed)
+		})
+	}
+}
+
+func testAffordableOriginal(t *testing.T, proposed bool) {
+	t.Helper()
+	f := startAnvil(t)
+	f.deploy(t)
+	var result any
+	f.call(t, &result, "evm_setAutomine", false)
+	postFixtureMark(t, f, 100)
+	slot := fixtureTxSlot(t, f)
+	// Age the pending journal entry so recovery considers a replacement immediately.
+	var signed types.Transaction
+	var rejected *types.Transaction
+	if err := f.db.Update(f.ctx, func(tx store.Tx) error {
+		var entry map[string]json.RawMessage
+		found, err := tx.Get("pending-transactions", slot, &entry)
+		if err != nil || !found {
+			return fmt.Errorf("read pending transaction: found=%t err=%w", found, err)
+		}
+		var raw []byte
+		if err := json.Unmarshal(entry["Raw"], &raw); err != nil {
+			return fmt.Errorf("read original transaction bytes: %w", err)
+		}
+		if err := signed.UnmarshalBinary(raw); err != nil {
+			return fmt.Errorf("decode original transaction: %w", err)
+		}
+		aged, err := json.Marshal(time.Now().Add(-time.Minute))
+		if err != nil {
+			return fmt.Errorf("age original transaction: %w", err)
+		}
+		entry["SignedAt"] = aged
+		if proposed {
+			rejected = signFixtureReplacement(t, f, &signed)
+			raw, err := rejected.MarshalBinary()
+			if err != nil {
+				return fmt.Errorf("encode rejected proposal: %w", err)
+			}
+			entry["Proposed"], err = json.Marshal(struct{ Raw []byte }{raw})
+			if err != nil {
+				return fmt.Errorf("persist rejected proposal: %w", err)
+			}
+		}
+		return tx.Put("pending-transactions", slot, entry)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.call(t, &result, "anvil_dropAllTransactions")
+	f.call(t, &result, "anvil_setBalance", f.treasury, hexutil.EncodeBig(signed.Cost()))
+	if proposed {
+		if err := f.rpc.SendTransaction(f.ctx, rejected); err == nil ||
+			!strings.Contains(strings.ToLower(err.Error()), "insufficient funds") {
+			t.Fatalf("fixture did not reject the unaffordable proposal: %v", err)
+		}
+	}
+	restarted := restartFixtureClient(t, f)
+	if err := restarted.ResumeTransactions(f.ctx, false); err != nil {
+		t.Fatalf("recover affordable original: %v", err)
+	}
+	f.mine(t, 1)
+	if _, err := f.rpc.TransactionReceipt(f.ctx, signed.Hash()); err != nil {
+		t.Fatalf("affordable original was stranded: %v", err)
+	}
+	f.waitMark(t, priceUnits(100))
+}
+
 func postFixtureMark(t *testing.T, f *anvilFixture, price int64) {
 	t.Helper()
 	head, err := f.client.Head(f.ctx)
@@ -1055,6 +1432,41 @@ func postFixtureMark(t *testing.T, f *anvilFixture, price int64) {
 	}
 }
 
+func restartFixtureClient(t *testing.T, f *anvilFixture) *chain.Client {
+	t.Helper()
+	key, err := crypto.LoadECDSA(f.keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := chain.New(f.ctx, f.rpc, f.client.ChainID, f.market, f.client.Deployment, 2*time.Second, f.db, key, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func signFixtureReplacement(t *testing.T, f *anvilFixture, original *types.Transaction) *types.Transaction {
+	t.Helper()
+	return signFixtureBid(t, f, original, new(big.Int).Lsh(original.GasFeeCap(), 1), new(big.Int).Lsh(original.GasTipCap(), 1))
+}
+
+func signFixtureBid(t *testing.T, f *anvilFixture, original *types.Transaction, feeCap, tip *big.Int) *types.Transaction {
+	t.Helper()
+	key, err := crypto.LoadECDSA(f.keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := types.NewTx(&types.DynamicFeeTx{
+		ChainID: original.ChainId(), Nonce: original.Nonce(), To: original.To(), Gas: original.Gas(),
+		Value: original.Value(), Data: original.Data(), GasFeeCap: feeCap, GasTipCap: tip,
+	})
+	signed, err := types.SignTx(candidate, types.LatestSignerForChainID(original.ChainId()), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signed
+}
+
 func fixtureTxSlot(t *testing.T, f *anvilFixture) string {
 	t.Helper()
 	genesis, err := f.rpc.HeaderByNumber(f.ctx, new(big.Int))
@@ -1062,4 +1474,518 @@ func fixtureTxSlot(t *testing.T, f *anvilFixture) string {
 		t.Fatal(err)
 	}
 	return f.client.ChainID.String() + "/" + genesis.Hash().Hex() + "/" + f.treasury.Hex()
+}
+
+func TestAnvilWaitsForUnjournaledPredecessorFinality(t *testing.T) {
+	f := startAnvil(t)
+	f.deploy(t)
+	var out any
+	f.call(t, &out, "anvil_impersonateAccount", f.treasury)
+	head, err := f.client.Head(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := bindings.NewRelayedView()
+	receipt := f.send(t, f.treasury, f.relay, relay.PackPostMark(f.client.Ticker, priceUnits(100), 0, head.Time))
+	finalized, err := f.client.Finalized(f.ctx)
+	if err != nil || finalized.Number.Cmp(receipt.BlockNumber) >= 0 {
+		t.Fatalf("fixture predecessor already finalized: %v", err)
+	}
+	next := bindings.IMarketViewMark{Price: priceUnits(90), CoreTimestamp: head.Time + 1}
+	if err := f.client.PostMark(f.ctx, f.relay, next); !errors.Is(err, chain.ErrTxPending) {
+		t.Fatalf("signed a successor of an unfinalized external nonce: %v", err)
+	}
+	f.mine(t, 5)
+	if err := f.client.PostMark(f.ctx, f.relay, next); err != nil {
+		t.Fatalf("finalized external predecessor still blocks signing: %v", err)
+	}
+	f.waitMark(t, priceUnits(90))
+}
+
+func TestAnvilReplacementFitsAffordableFeeCap(t *testing.T) {
+	f := startAnvil(t)
+	f.deploy(t)
+	var out any
+	f.call(t, &out, "evm_setAutomine", false)
+	postFixtureMark(t, f, 100)
+	original := fixtureSignedTransaction(t, f)
+	f.call(t, &out, "anvil_dropAllTransactions")
+	f.call(t, &out, "anvil_setNextBlockBaseFeePerGas", "0x174876e800")
+	f.mine(t, 1)
+	head, err := f.client.Head(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip, err := f.rpc.SuggestGasTipCap(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feeCap := new(big.Int).Add(head.BaseFee, tip)
+	balance := new(big.Int).Mul(feeCap, new(big.Int).SetUint64(original.Gas()))
+	f.call(t, &out, "anvil_setBalance", f.treasury, hexutil.EncodeBig(balance))
+	if err := f.client.ResumeTransactions(f.ctx, false); err != nil {
+		t.Fatalf("affordable replacement failed: %v", err)
+	}
+	replacement := fixtureSignedTransaction(t, f)
+	if replacement.Nonce() != original.Nonce() || string(replacement.Data()) != string(original.Data()) ||
+		replacement.GasFeeCap().Cmp(feeCap) > 0 || replacement.Hash() == original.Hash() {
+		t.Fatal("replacement did not preserve the action at an affordable fee")
+	}
+	f.mine(t, 2)
+	f.waitMark(t, priceUnits(100))
+}
+
+func TestAnvilDoesNotBumpRepeatedlyOnUnchangedHead(t *testing.T) {
+	f := startAnvil(t)
+	f.deploy(t)
+	var out any
+	f.call(t, &out, "evm_setAutomine", false)
+	postFixtureMark(t, f, 100)
+	original := fixtureSignedTransaction(t, f)
+	slot := fixtureTxSlot(t, f)
+	for range 4 {
+		if err := f.db.Update(f.ctx, func(tx store.Tx) error {
+			var entry map[string]json.RawMessage
+			found, err := tx.Get("pending-transactions", slot, &entry)
+			if err != nil || !found {
+				return fmt.Errorf("read journal entry: found=%t err=%w", found, err)
+			}
+			entry["SignedAt"] = json.RawMessage(`"2000-01-01T00:00:00Z"`)
+			return tx.Put("pending-transactions", slot, entry)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.client.ResumeTransactions(f.ctx, false); err != nil && !errors.Is(err, chain.ErrTxPending) {
+			t.Fatal(err)
+		}
+	}
+	if got := fixtureSignedTransaction(t, f); got.Hash() != original.Hash() {
+		t.Fatalf("raised fees on unchanged head: original tip=%s current tip=%s", original.GasTipCap(), got.GasTipCap())
+	}
+}
+
+func fixtureSignedTransaction(t *testing.T, f *anvilFixture) *types.Transaction {
+	t.Helper()
+	entry, found, err := store.Read[struct{ Raw []byte }](f.ctx, f.db, "pending-transactions", fixtureTxSlot(t, f))
+	if err != nil || !found {
+		t.Fatalf("read signed journal entry: found=%t err=%v", found, err)
+	}
+	var signed types.Transaction
+	if err := signed.UnmarshalBinary(entry.Raw); err != nil {
+		t.Fatal(err)
+	}
+	return &signed
+}
+
+func TestAnvilRecoveryReplacesInsufficientGasBeforeReplay(t *testing.T) {
+	f := startAnvil(t)
+	f.deploy(t)
+	var result any
+	f.call(t, &result, "evm_setAutomine", false)
+	postFixtureMark(t, f, 100)
+	original := fixtureSignedTransaction(t, f)
+	key, err := crypto.LoadECDSA(f.keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const shortGas = 25_000
+	short, err := types.SignTx(types.NewTx(&types.DynamicFeeTx{
+		ChainID: original.ChainId(), Nonce: original.Nonce(), To: original.To(), Gas: shortGas,
+		Value: original.Value(), Data: original.Data(), GasFeeCap: original.GasFeeCap(), GasTipCap: original.GasTipCap(),
+	}), types.LatestSignerForChainID(original.ChainId()), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := short.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawJSON, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := fixtureTxSlot(t, f)
+	if err := f.db.Update(f.ctx, func(tx store.Tx) error {
+		var entry map[string]json.RawMessage
+		found, err := tx.Get("pending-transactions", slot, &entry)
+		if err != nil || !found {
+			return fmt.Errorf("read journal: found=%t err=%w", found, err)
+		}
+		entry["Raw"] = rawJSON
+		return tx.Put("pending-transactions", slot, entry)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.call(t, &result, "anvil_dropAllTransactions")
+	f.mine(t, 1)
+	if err := f.client.ResumeTransactions(f.ctx, false); err != nil {
+		t.Fatalf("recover insufficient allowance: %v", err)
+	}
+	replacement := fixtureSignedTransaction(t, f)
+	if replacement.Gas() <= shortGas || replacement.Nonce() != short.Nonce() {
+		t.Fatalf("gas replacement = %d at nonce %d", replacement.Gas(), replacement.Nonce())
+	}
+	f.mine(t, 1)
+	receipt, err := f.rpc.TransactionReceipt(f.ctx, replacement.Hash())
+	if err != nil || receipt.Status != types.ReceiptStatusSuccessful {
+		t.Fatalf("replacement receipt=%+v err=%v", receipt, err)
+	}
+	if _, err := f.rpc.TransactionReceipt(f.ctx, short.Hash()); !errors.Is(err, ethereum.NotFound) {
+		t.Fatalf("insufficient-gas bytes reached a block: %v", err)
+	}
+}
+
+func TestAnvilPricesCancellationAgainstRetainedPendingBid(t *testing.T) {
+	f := startAnvil(t)
+	f.deploy(t)
+	relay := bindings.NewRelayedView()
+	f.send(t, f.owner, f.relay, relay.PackSetRelayer(f.owner, true))
+
+	var out any
+	f.call(t, &out, "evm_setAutomine", false)
+	postFixtureMark(t, f, 100)
+	preferred := fixtureSignedTransaction(t, f)
+	bump := func(fee *big.Int) *big.Int {
+		return new(big.Int).Add(fee, new(big.Int).Quo(fee, big.NewInt(10)))
+	}
+	retained := signFixtureBid(t, f, preferred, bump(preferred.GasFeeCap()), bump(preferred.GasTipCap()))
+
+	f.call(t, &out, "anvil_dropAllTransactions")
+	f.call(t, &out, "evm_setAutomine", true)
+	head, err := f.client.Head(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.send(t, f.owner, f.relay, relay.PackPostMark(f.client.Ticker, priceUnits(90), 0, head.Time))
+	f.call(t, &out, "evm_setAutomine", false)
+
+	setFixtureJournalCandidate(t, f, "Previous", retained, head.Number)
+	// This proposal was signed before the external mark made its original action obsolete.
+	setFixtureJournalCandidate(t, f, "Proposed", signFixtureReplacement(t, f, preferred), head.Number)
+	if err := f.rpc.SendTransaction(f.ctx, retained); err != nil {
+		t.Fatal(err)
+	}
+	_, pending, err := f.rpc.TransactionByHash(f.ctx, retained.Hash())
+	if err != nil || !pending {
+		t.Fatalf("retained bid must be pending: %t, %v", pending, err)
+	}
+	restarted := restartFixtureClient(t, f)
+	if err := restarted.ResumeTransactions(f.ctx, false); err != nil {
+		t.Fatalf("replace obsolete retained bid: %v", err)
+	}
+	cancel := fixtureSignedTransaction(t, f)
+	if cancel.Nonce() != retained.Nonce() || cancel.To() == nil || *cancel.To() != f.treasury ||
+		len(cancel.Data()) != 0 || cancel.GasTipCap().Cmp(bump(retained.GasTipCap())) < 0 ||
+		cancel.GasFeeCap().Cmp(bump(retained.GasFeeCap())) < 0 {
+		t.Fatalf("cancellation did not replace the actual pending bid: tip=%s cap=%s", cancel.GasTipCap(), cancel.GasFeeCap())
+	}
+	f.mine(t, 1)
+	receipt, err := f.rpc.TransactionReceipt(f.ctx, cancel.Hash())
+	if err != nil || receipt.Status != types.ReceiptStatusSuccessful {
+		t.Fatalf("cancellation did not mine successfully: %v", err)
+	}
+	f.waitMark(t, priceUnits(90))
+}
+
+func TestAnvilResendsSavedProposalOnTheSameBlock(t *testing.T) {
+	f := startAnvil(t)
+	f.deploy(t)
+	var out any
+	f.call(t, &out, "evm_setAutomine", false)
+	postFixtureMark(t, f, 100)
+	head, err := f.client.Head(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := fixtureSignedTransaction(t, f)
+	proposal := signFixtureReplacement(t, f, original)
+	setFixtureJournalCandidate(t, f, "Proposed", proposal, head.Number)
+
+	restarted := restartFixtureClient(t, f)
+	if err := restarted.ResumeTransactions(f.ctx, false); err != nil {
+		t.Fatalf("resend the journaled proposal without a newer block: %v", err)
+	}
+	if got := fixtureSignedTransaction(t, f); got.Hash() != proposal.Hash() {
+		t.Fatalf("sent candidate %s, want stored proposal %s", got.Hash(), proposal.Hash())
+	}
+	f.mine(t, 1)
+	receipt, err := f.rpc.TransactionReceipt(f.ctx, proposal.Hash())
+	if err != nil || receipt.Status != types.ReceiptStatusSuccessful {
+		t.Fatalf("stored proposal did not mine successfully: %v", err)
+	}
+	f.waitMark(t, priceUnits(100))
+}
+
+func setFixtureJournalCandidate(t *testing.T, f *anvilFixture, field string, signed *types.Transaction, block *big.Int) {
+	t.Helper()
+	setFixtureJournalCandidateAt(t, f, field, signed, block, time.Now().Add(-time.Hour))
+}
+
+func setFixtureJournalCandidateAt(t *testing.T, f *anvilFixture, field string, signed *types.Transaction, block *big.Int, signedAt time.Time) {
+	t.Helper()
+	slot := fixtureTxSlot(t, f)
+	raw, err := signed.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := struct {
+		Raw        []byte
+		SignedAt   time.Time
+		PriceBlock *big.Int
+	}{raw, signedAt, block}
+	var value any = candidate
+	if field == "Previous" {
+		value = []any{candidate}
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Update(f.ctx, func(tx store.Tx) error {
+		var entry map[string]json.RawMessage
+		found, err := tx.Get("pending-transactions", slot, &entry)
+		if err != nil || !found {
+			return fmt.Errorf("read journal entry: found=%t err=%w", found, err)
+		}
+		entry[field] = encoded
+		return tx.Put("pending-transactions", slot, entry)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAnvilDoesNotReplayCancellationAfterAuthorizationReturns(t *testing.T) {
+	t.Run("unsubmitted proposal", func(t *testing.T) { testRestoredAuthorization(t, false) })
+	t.Run("dropped preferred cancellation", func(t *testing.T) { testRestoredAuthorization(t, true) })
+}
+
+func testRestoredAuthorization(t *testing.T, acknowledged bool) {
+	t.Helper()
+	f := startAnvil(t)
+	f.deploy(t)
+	relay := bindings.NewRelayedView()
+	var out any
+	f.call(t, &out, "evm_setAutomine", false)
+	postFixtureMark(t, f, 100)
+	original := fixtureSignedTransaction(t, f)
+	f.call(t, &out, "anvil_dropAllTransactions")
+	f.call(t, &out, "evm_setAutomine", true)
+	f.send(t, f.owner, f.relay, relay.PackSetRelayer(f.treasury, false))
+
+	head, err := f.client.Head(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := crypto.LoadECDSA(f.keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel := types.NewTx(&types.DynamicFeeTx{
+		ChainID: original.ChainId(), Nonce: original.Nonce(), To: &f.treasury, Gas: 21_000,
+		GasFeeCap: new(big.Int).Lsh(original.GasFeeCap(), 1), GasTipCap: new(big.Int).Lsh(original.GasTipCap(), 1),
+	})
+	saved, err := types.SignTx(cancel, types.LatestSignerForChainID(original.ChainId()), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setFixtureJournalCandidate(t, f, "Proposed", saved, head.Number)
+	if acknowledged {
+		f.call(t, &out, "evm_setAutomine", false)
+		if err := f.client.ResumeTransactions(f.ctx, false); err != nil {
+			t.Fatalf("still-obsolete action should permit cancellation replay: %v", err)
+		}
+		if got := fixtureSignedTransaction(t, f); got.Hash() != saved.Hash() {
+			t.Fatalf("cancellation was not promoted: %s", got.Hash())
+		}
+		f.call(t, &out, "anvil_dropAllTransactions")
+		f.call(t, &out, "evm_setAutomine", true)
+	}
+	f.send(t, f.owner, f.relay, relay.PackSetRelayer(f.treasury, true))
+	f.call(t, &out, "evm_setAutomine", false)
+	if !acknowledged {
+		if err := f.rpc.SendTransaction(f.ctx, original); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restarted := restartFixtureClient(t, f)
+	if err := restarted.ResumeTransactions(f.ctx, false); err != nil && !errors.Is(err, chain.ErrTxPending) {
+		t.Fatal(err)
+	}
+	f.mine(t, 1)
+	receipt, err := f.rpc.TransactionReceipt(f.ctx, original.Hash())
+	if err != nil || receipt.Status != types.ReceiptStatusSuccessful {
+		t.Fatalf("restored action was displaced by an obsolete cancellation: %v", err)
+	}
+	f.waitMark(t, priceUnits(100))
+}
+
+func TestAnvilDoesNotReplayLegacyProposalAboveTipCeiling(t *testing.T) {
+	t.Run("unsubmitted proposal", func(t *testing.T) { testLegacyReplayTipCeiling(t, false) })
+	t.Run("dropped preferred bid", func(t *testing.T) { testLegacyReplayTipCeiling(t, true) })
+}
+
+func testLegacyReplayTipCeiling(t *testing.T, preferred bool) {
+	t.Helper()
+	f := startAnvil(t)
+	f.deploy(t)
+	var out any
+	f.call(t, &out, "anvil_setNextBlockBaseFeePerGas", "0x2540be400")
+	f.mine(t, 1)
+	f.call(t, &out, "evm_setAutomine", false)
+	postFixtureMark(t, f, 100)
+	original := fixtureSignedTransaction(t, f)
+	head, err := f.client.Head(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The proposal's fee cap is within the ceiling. Its tip alone exceeds it.
+	feeCap := new(big.Int).Add(original.GasFeeCap(), new(big.Int).Quo(original.GasFeeCap(), big.NewInt(10)))
+	tip := new(big.Int).Mul(original.GasTipCap(), big.NewInt(5))
+	proposal := signFixtureBid(t, f, original, feeCap, tip)
+	setFixtureJournalCandidate(t, f, "Proposed", proposal, head.Number)
+	if preferred {
+		f.call(t, &out, "anvil_dropAllTransactions")
+		setFixtureJournalCandidate(t, f, "Previous", original, head.Number)
+	}
+	slot := fixtureTxSlot(t, f)
+	if err := f.db.Update(f.ctx, func(tx store.Tx) error {
+		var entry map[string]json.RawMessage
+		found, err := tx.Get("pending-transactions", slot, &entry)
+		if err != nil || !found {
+			return fmt.Errorf("read legacy journal entry: found=%t err=%w", found, err)
+		}
+		delete(entry, "OriginalFees")
+		if preferred {
+			var candidate struct{ Raw json.RawMessage }
+			if err := json.Unmarshal(entry["Proposed"], &candidate); err != nil {
+				return fmt.Errorf("decode fixture replacement: %w", err)
+			}
+			entry["Raw"] = candidate.Raw
+			delete(entry, "Proposed")
+		}
+		return tx.Put("pending-transactions", slot, entry)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := restartFixtureClient(t, f)
+	if err := restarted.ResumeTransactions(f.ctx, false); err != nil && !errors.Is(err, chain.ErrTxPending) {
+		t.Fatal(err)
+	}
+	f.mine(t, 1)
+	receipt, err := f.rpc.TransactionReceipt(f.ctx, original.Hash())
+	if err != nil || receipt.Status != types.ReceiptStatusSuccessful {
+		t.Fatalf("legacy over-ceiling proposal displaced the original: %v", err)
+	}
+	f.waitMark(t, priceUnits(100))
+}
+
+func TestAnvilRechecksPendingCancellationBeforeCooldown(t *testing.T) {
+	t.Run("acknowledged in journal", func(t *testing.T) { testPendingCancellationCooldown(t, true, true) })
+	t.Run("accepted before journal acknowledgement", func(t *testing.T) { testPendingCancellationCooldown(t, false, true) })
+	t.Run("action still obsolete", func(t *testing.T) { testPendingCancellationCooldown(t, true, false) })
+}
+
+func testPendingCancellationCooldown(t *testing.T, acknowledged, restoreAuthorization bool) {
+	t.Helper()
+	f := startAnvil(t)
+	f.deploy(t)
+	relay := bindings.NewRelayedView()
+	var out any
+	f.call(t, &out, "evm_setAutomine", false)
+	postFixtureMark(t, f, 100)
+	original := fixtureSignedTransaction(t, f)
+	f.call(t, &out, "anvil_dropAllTransactions")
+	f.call(t, &out, "evm_setAutomine", true)
+	f.send(t, f.owner, f.relay, relay.PackSetRelayer(f.treasury, false))
+
+	head, err := f.client.Head(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := crypto.LoadECDSA(f.keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bump := func(fee *big.Int) *big.Int {
+		return new(big.Int).Add(fee, new(big.Int).Quo(fee, big.NewInt(10)))
+	}
+	cancel := types.NewTx(&types.DynamicFeeTx{
+		ChainID: original.ChainId(), Nonce: original.Nonce(), To: &f.treasury, Gas: 21_000,
+		GasFeeCap: bump(original.GasFeeCap()), GasTipCap: bump(original.GasTipCap()),
+	})
+	saved, err := types.SignTx(cancel, types.LatestSignerForChainID(original.ChainId()), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedAt := time.Now()
+	setFixtureJournalCandidateAt(t, f, "Proposed", saved, head.Number, signedAt)
+	f.call(t, &out, "evm_setAutomine", false)
+	if acknowledged {
+		if err := f.client.ResumeTransactions(f.ctx, false); err != nil {
+			t.Fatalf("broadcast cancellation while action is obsolete: %v", err)
+		}
+		if got := fixtureSignedTransaction(t, f); got.Hash() != saved.Hash() {
+			t.Fatalf("cancellation was not promoted: %s", got.Hash())
+		}
+	} else if err := f.rpc.SendTransaction(f.ctx, saved); err != nil {
+		t.Fatal(err)
+	}
+
+	restore := relay.PackSetRelayer(f.treasury, restoreAuthorization)
+	gas, err := f.rpc.EstimateGas(f.ctx, ethereum.CallMsg{From: f.owner, To: &f.relay, Data: restore})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Give the authorization transaction priority and restrict the next block to it.
+	f.call(t, &out, "evm_setBlockGasLimit", hexutil.EncodeUint64(gas))
+	tip := new(big.Int).Lsh(saved.GasTipCap(), 3)
+	feeCap := new(big.Int).Add(new(big.Int).Lsh(head.BaseFee, 1), tip)
+	var restoreHash common.Hash
+	f.call(t, &restoreHash, "eth_sendTransaction", map[string]any{
+		"from": f.owner, "to": f.relay, "data": hexutil.Bytes(restore), "gas": hexutil.EncodeUint64(gas),
+		"maxPriorityFeePerGas": hexutil.EncodeBig(tip), "maxFeePerGas": hexutil.EncodeBig(feeCap),
+	})
+	f.mine(t, 1)
+	f.call(t, &out, "evm_setBlockGasLimit", hexutil.EncodeUint64(head.GasLimit))
+	receipt, err := f.rpc.TransactionReceipt(f.ctx, restoreHash)
+	if err != nil || receipt.Status != types.ReceiptStatusSuccessful {
+		t.Fatalf("restore authorization in its own block: %v", err)
+	}
+	_, pending, err := f.rpc.TransactionByHash(f.ctx, saved.Hash())
+	if err != nil || !pending {
+		t.Fatalf("fixture did not keep cancellation pending: pending=%t err=%v", pending, err)
+	}
+	latest, err := f.client.Head(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requiredFee := new(big.Int).Add(latest.BaseFee, saved.GasTipCap())
+	if latest.Number.Cmp(head.Number) <= 0 || saved.GasFeeCap().Cmp(requiredFee) < 0 ||
+		time.Since(signedAt) >= 15*time.Second {
+		t.Fatal("fixture needs a newer block and an adequately priced cancellation within the cooldown")
+	}
+
+	restarted := restartFixtureClient(t, f)
+	if err := restarted.ResumeTransactions(f.ctx, false); !restoreAuthorization {
+		if !errors.Is(err, chain.ErrTxPending) || fixtureSignedTransaction(t, f).Hash() != saved.Hash() {
+			t.Fatalf("an obsolete action should leave its cancellation pending: %v", err)
+		}
+		return
+	} else if err != nil {
+		t.Fatalf("restore valid action before cancellation cooldown expires: %v", err)
+	}
+	restored := fixtureSignedTransaction(t, f)
+	if restored.Nonce() != original.Nonce() || !bytes.Equal(restored.Data(), original.Data()) ||
+		restored.GasTipCap().Cmp(bump(saved.GasTipCap())) < 0 ||
+		restored.GasTipCap().Cmp(new(big.Int).Lsh(original.GasTipCap(), 1)) > 0 {
+		t.Fatal("restored bid must use the original action and meet the pending cancellation's fee bump and ceiling")
+	}
+	f.mine(t, 1)
+	receipt, err = f.rpc.TransactionReceipt(f.ctx, restored.Hash())
+	if err != nil || receipt.Status != types.ReceiptStatusSuccessful {
+		t.Fatalf("restored action did not mine: %v", err)
+	}
+	f.waitMark(t, priceUnits(100))
 }
