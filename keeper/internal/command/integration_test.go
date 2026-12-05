@@ -42,7 +42,136 @@ func TestAnvilLifecycle(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build keepers: %v\n%s", err, out)
 	}
-	t.Run("clean-and-reorg", func(t *testing.T) { testLifecycle(t, bin, true) })
+	for _, scenario := range []struct {
+		name  string
+		crash bool
+		reorg bool
+	}{
+		{"clean-and-reorg", false, true},
+		{"restart-after-execution", true, false},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			testLifecycle(t, bin, scenario.crash, scenario.reorg)
+		})
+	}
+	t.Run("upgrade-saved-funding", func(t *testing.T) {
+		for _, replacement := range []string{"pending", "cancelled"} {
+			t.Run(replacement, func(t *testing.T) {
+				testFundedPurchaseUpgrade(t, bin, replacement == "cancelled")
+			})
+		}
+	})
+}
+
+func testFundedPurchaseUpgrade(t *testing.T, bin string, cancelRequest bool) {
+	t.Helper()
+	f := startAnvil(t)
+	cfg, market, _ := f.deploy(t)
+	postFixtureMark(t, f, 100)
+	f.waitMark(t, priceUnits(100))
+	requestID := big.NewInt(1)
+	receipt := f.send(t, f.borrower, f.market, market.PackRequestLoan(
+		priceUnits(1), priceUnits(90), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	f.mine(t, 5)
+	if err := f.client.ResumeTransactions(f.ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	block := receipt.BlockNumber.Uint64()
+	events, err := f.client.Requests(f.ctx, block, block)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("read request origin: %+v, %v", events, err)
+	}
+	request, err := f.client.Request(f.ctx, nil, requestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := venue.NewPurchaseID(f.client.ChainID, f.market, requestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := f.client.Head(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture := worker.Purchase{ID: id, Origin: events[0], Venue: venue.SimulatedVenueTag, Account: "simulated", Status: "funded",
+		Spec: venue.PutSpec{Underlying: "NVDA", Strike: request.Strike, Expiry: chain.UnixTime(f.expiry), Quantity: request.Collateral},
+		Fill: &venue.Fill{Venue: venue.SimulatedVenueTag, ExecutionID: "original-execution", Ref: id.SimulatedSettlementRef(),
+			SettlementRelay: f.relay, FilledAt: chain.BlockTime(head), OptionType: venue.OptionTypePut, Underlying: "NVDA",
+			Strike: request.Strike, Expiry: chain.UnixTime(f.expiry), Quantity: request.Collateral, Premium: request.MaxPremium}}
+	identity, err := capture.Fill.PurchaseIdentity(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutoff := request.RequestedAt + request.Terms.RequestTimeout
+	var snapshot string
+	f.call(t, &snapshot, "evm_snapshot")
+	if err := f.client.Fund(f.ctx, head, bindings.IHedgeAttestorFill{
+		Market: f.market, RequestId: requestID, Venue: identity.Venue, Underlying: f.client.Ticker,
+		Strike: request.Strike, Expiry: request.Expiry, Quantity: request.Collateral, Premium: request.MaxPremium,
+		VenueRef: identity.Ref, ExecutionId: identity.ExecutionID, ValidUntil: cutoff,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.mine(t, 5)
+	finalized, err := f.client.Finalized(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.client.Funded(f.ctx, events[0], finalized, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	scope, key := f.client.Scope, common.BigToHash(requestID).Hex()
+	if err := f.db.Update(f.ctx, func(tx store.Tx) error {
+		if err := tx.Put("hedge-purchases/"+scope, id.Key(), capture); err != nil {
+			return err
+		}
+		if err := tx.Put("finalized-requests/"+scope, key, events[0]); err != nil {
+			return err
+		}
+		return tx.Put("request-enrollments/"+scope, key, true)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var reverted bool
+	f.call(t, &reverted, "evm_revert", snapshot)
+	if !reverted {
+		t.Fatal("could not restore snapshot before funding")
+	}
+	wantStatus := ""
+	if cancelRequest {
+		f.warp(t, cutoff+1)
+		f.send(t, f.buyer, f.market, market.PackCancelRequest(requestID))
+		f.mine(t, 5)
+		wantStatus = "treasury"
+	}
+	env := slices.DeleteFunc(f.environment(t, cfg), func(s string) bool {
+		return strings.HasPrefix(s, "FLOOR_SIGNER_KEY_FILE=") || strings.HasPrefix(s, "FLOOR_TX_KEY_FILE=")
+	})
+	before, err := f.client.Head(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		upgrade := exec.CommandContext(f.ctx, filepath.Join(bin, "hedgekeeper"), "--upgrade-state")
+		upgrade.Env = env
+		if out, err := upgrade.CombinedOutput(); err != nil || !strings.Contains(string(out), "keeper state upgraded") {
+			t.Fatalf("upgrade existing bbolt database: %v\n%s", err, out)
+		}
+		after, err := f.client.Head(f.ctx)
+		if err != nil || after.Hash() != before.Hash() {
+			t.Fatalf("upgrade did not preserve chain head: %v", err)
+		}
+		p := f.purchase(t, 1)
+		if p == nil || p.Status != wantStatus || p.Fill == nil || p.Fill.ExecutionID != capture.Fill.ExecutionID {
+			t.Fatalf("upgrade lost execution or left wrong status: %+v", p)
+		}
+		for kind, want := range map[string]bool{"hedge": true, "settle": !cancelRequest} {
+			_, found, err := store.Read[chain.RequestEvent](f.ctx, f.db, "request-work/"+kind+"/"+scope, key)
+			if err != nil || found != want {
+				t.Fatalf("%s work found = %t, want %t, err = %v", kind, found, want, err)
+			}
+		}
+	}
 }
 
 func TestAnvilBorrowerClaimsCollateralFromExpiredRequest(t *testing.T) {
@@ -81,6 +210,251 @@ func TestAnvilBorrowerClaimsCollateralFromExpiredRequest(t *testing.T) {
 	f.send(t, f.borrower, f.market, market.PackClaimCollateral())
 	if got := credit(); got.Sign() != 0 {
 		t.Fatalf("claim left a collateral credit of %s", got)
+	}
+}
+
+func TestAnvilSlowFinalityRestartRecoversPersistedPurchase(t *testing.T) {
+	f := startAnvilOnChain(t, 99801)
+	cfg, market, _ := f.deploy(t)
+	cfg.AllowTestnet = true
+	t.Setenv("FLOOR_TX_KEY_FILE", f.keyPath)
+	t.Setenv("FLOOR_SIGNER_KEY_FILE", f.keyPath)
+	postFixtureMark(t, f, 100)
+	f.waitMark(t, priceUnits(100))
+
+	collateral := priceUnits(1)
+	receipt := f.send(t, f.borrower, f.market, market.PackRequestLoan(
+		collateral, priceUnits(90), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	id := big.NewInt(1)
+	request, err := f.client.Request(f.ctx, nil, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	purchaseID, err := venue.NewPurchaseID(f.client.ChainID, f.market, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := chain.UnixTime(request.RequestedAt)
+	sim := venue.SimulatedVenue{Store: f.db, Scope: f.client.Scope, Relay: f.relay, Now: func() time.Time { return now }}
+	spec := venue.PutSpec{Underlying: f.client.Underlying, Strike: request.Strike,
+		Expiry: chain.UnixTime(request.Expiry), Quantity: collateral}
+	deadline := chain.UnixTime(request.RequestedAt + request.Terms.RequestTimeout)
+	quote := venue.Quote{Premium: request.MaxPremium, ValidUntil: deadline, SettlementRelay: f.relay}
+	fill, err := sim.Buy(f.ctx, purchaseID, spec, quote, deadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := worker.Purchase{
+		ID:     purchaseID,
+		Origin: chain.RequestEvent{ID: id, BlockNumber: receipt.BlockNumber.Uint64(), BlockHash: receipt.BlockHash, LogIndex: receipt.Logs[0].Index},
+		Spec:   spec, Venue: venue.SimulatedVenueTag, Account: "simulated",
+		Attempts: []worker.Attempt{{Opened: now, Deadline: deadline, Quote: quote}}, Fill: &fill,
+	}
+	for _, event := range receipt.Logs {
+		if _, err := market.UnpackLoanRequestedEvent(event); err == nil {
+			p.Origin.LogIndex = event.Index
+		}
+	}
+	if err := f.db.Update(f.ctx, func(tx store.Tx) error {
+		return tx.Put("hedge-purchases/"+f.client.Scope, purchaseID.Key(), p)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.send(t, f.borrower, f.market, market.PackRequestLoan(
+		collateral, priceUnits(90), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	f.mine(t, 5)
+	f.warp(t, request.RequestedAt+request.Terms.RequestTimeout+5)
+	lag, window, err := f.client.FinalityWindow(f.ctx)
+	if err != nil || lag < window {
+		t.Fatalf("fixture failed to create slow finality: lag=%d window=%d err=%v", lag, window, err)
+	}
+
+	runCtx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- run(runCtx, cfg, "hedgekeeper", slog.New(slog.DiscardHandler)) }()
+	waitFor(t, "expired request cancelled during slow finality", func() bool {
+		select {
+		case err := <-done:
+			t.Fatalf("hedgekeeper exited during slow finality: %v", err)
+		default:
+		}
+		current, err := f.client.Request(f.ctx, nil, id)
+		return err == nil && current.Status == chain.RequestCancelled
+	})
+	f.warp(t, request.Expiry+60)
+	f.mine(t, 5)
+	waitFor(t, "persisted treasury purchase recovered after expiry", func() bool {
+		recovered := f.purchase(t, 1)
+		return recovered != nil && recovered.Status == "treasury-settled" && recovered.Fill.ExecutionID == fill.ExecutionID
+	})
+	if other := f.purchase(t, 2); other != nil {
+		t.Fatalf("keeper opened a new buy during the slow-finality restart: %+v", other)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("stop hedgekeeper: %v", err)
+	}
+}
+
+func TestAnvilDeploymentAnchorSurvivesScanCorrectionAndSeparatesReset(t *testing.T) {
+	f := startAnvil(t)
+	var snapshot string
+	f.call(t, &snapshot, "evm_snapshot")
+	cfg, market, _ := f.deploy(t)
+	firstKey, err := crypto.LoadECDSA(f.keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSlot := fixtureTxSlot(t, f)
+	first, address := f.client, f.market
+	postFixtureMark(t, f, 100)
+	f.waitMark(t, priceUnits(100))
+	collateral := priceUnits(1)
+	receipt := f.send(t, f.borrower, f.market, market.PackRequestLoan(
+		collateral, priceUnits(90), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	f.mine(t, 5)
+	id := big.NewInt(1)
+	purchaseID, err := venue.NewPurchaseID(first.ChainID, first.Market, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := chain.RequestEvent{ID: id, BlockNumber: receipt.BlockNumber.Uint64(), BlockHash: receipt.BlockHash}
+	legacy := first.Scope[:strings.LastIndexByte(first.Scope, '/')]
+	if err := f.db.Update(f.ctx, func(tx store.Tx) error {
+		return tx.Put("hedge-purchases/"+legacy, purchaseID.Key(), worker.Purchase{ID: purchaseID, Origin: origin, Status: "funded"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.DeploymentBlock++
+	corrected, err := connect(f.ctx, cfg, f.db, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer corrected.RPC.Close()
+	if err := corrected.MigrateState(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if corrected.Scope != first.Scope || f.purchase(t, 1) == nil {
+		t.Fatal("scan correction changed the deployment scope or lost a canonical purchase")
+	}
+	if err := f.db.Update(f.ctx, func(tx store.Tx) error {
+		return tx.Put("request-cursors", corrected.Scope, uint64(10_000))
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var reverted bool
+	f.call(t, &reverted, "evm_revert", snapshot)
+	if !reverted {
+		t.Fatal("could not reset Anvil to the same genesis")
+	}
+	head, err := f.client.Head(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.warp(t, head.Time+3)
+	f.deploy(t)
+	if f.market != address || f.client.Scope == first.Scope {
+		t.Fatalf("reset did not isolate the reused market address: %s scope=%s", f.market, f.client.Scope)
+	}
+	if err := f.client.MigrateState(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := store.Read[uint64](f.ctx, f.db, "request-cursors", f.client.Scope); err != nil || found {
+		t.Fatalf("reset inherited a prior scan cursor: found=%t err=%v", found, err)
+	}
+	if f.purchase(t, 1) != nil {
+		t.Fatal("reset inherited a prior purchase")
+	}
+	reusedSender, err := chain.New(f.ctx, f.rpc, f.client.ChainID, f.market, f.client.Deployment, time.Second, f.db, firstKey, firstKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reusedSender.ResumeTransactions(f.ctx, false); err != nil {
+		t.Fatalf("recover old journal on reset: %v", err)
+	}
+	if _, found, err := store.Read[struct{ Raw []byte }](f.ctx, f.db, "pending-transactions", oldSlot); err != nil || found {
+		t.Fatalf("reset left pending bytes for the previous deployment: found=%t err=%v", found, err)
+	}
+	if err := corrected.VerifyDeployment(f.ctx); err == nil {
+		t.Fatal("a running client accepted the replaced deployment block")
+	}
+}
+
+func TestAnvilFundingCacheFollowsReplacementFundingBlock(t *testing.T) {
+	f := startAnvil(t)
+	_, market, _ := f.deploy(t)
+	postFixtureMark(t, f, 100)
+	f.waitMark(t, priceUnits(100))
+	requestID := big.NewInt(1)
+	receipt := f.send(t, f.borrower, f.market, market.PackRequestLoan(
+		priceUnits(1), priceUnits(90), f.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
+	event := chain.RequestEvent{ID: requestID, BlockNumber: receipt.BlockNumber.Uint64(), BlockHash: receipt.BlockHash}
+	f.mine(t, 5)
+	if err := f.client.ResumeTransactions(f.ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	req, err := f.client.Request(f.ctx, nil, requestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutoff := req.RequestedAt + req.Terms.RequestTimeout
+
+	var snapshot string
+	f.call(t, &snapshot, "evm_snapshot")
+	fund := func(client *chain.Client, execution byte) {
+		t.Helper()
+		head, err := client.Head(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := bindings.IHedgeAttestorFill{
+			Market: f.market, RequestId: requestID, Venue: [32]byte{'S', 'I', 'M'}, Underlying: client.Ticker,
+			Strike: req.Strike, Expiry: req.Expiry, Quantity: req.Collateral, Premium: req.MaxPremium,
+			VenueRef: [32]byte{1}, ExecutionId: [32]byte{execution}, ValidUntil: cutoff,
+		}
+		if err := client.Fund(f.ctx, head, msg); err != nil {
+			t.Fatal(err)
+		}
+		f.mine(t, 5)
+	}
+	readFunding := func() *bindings.FloorMarketLoanFunded {
+		t.Helper()
+		finalized, err := f.client.Finalized(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		funded, err := f.client.Funded(f.ctx, event, finalized, cutoff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return funded
+	}
+	fund(f.client, 1)
+	first := readFunding()
+	var reverted bool
+	f.call(t, &reverted, "evm_revert", snapshot)
+	if !reverted {
+		t.Fatal("could not restore snapshot before funding")
+	}
+	key, err := crypto.LoadECDSA(f.keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The second sender journal starts from the restored chain. Keep the
+	// original database open to exercise its cached funding event.
+	fresh := store.New(filepath.Join(t.TempDir(), "funding-branch.bolt"))
+	alternate, err := chain.New(f.ctx, f.rpc, f.client.ChainID, f.market, f.client.Deployment, time.Second, fresh, key, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fund(alternate, 2)
+	for range 2 {
+		replacement := readFunding()
+		if replacement.ExecutionId != [32]byte{2} || replacement.Raw.BlockHash == first.Raw.BlockHash {
+			t.Fatalf("reused reverted execution %+v", replacement.ExecutionId)
+		}
 	}
 }
 
@@ -134,7 +508,7 @@ func TestAnvilStaticHeartbeatUsesInclusionTimeAndRefusesFastHost(t *testing.T) {
 	}
 }
 
-func testLifecycle(t *testing.T, bin string, reorg bool) {
+func testLifecycle(t *testing.T, bin string, crash, reorg bool) {
 	t.Helper()
 	fixture := startAnvil(t)
 	cfg, market, usdc := fixture.deploy(t)
@@ -153,7 +527,11 @@ func testLifecycle(t *testing.T, bin string, reorg bool) {
 	fixture.waitMark(t, priceUnits(100))
 	stopProcess(relayProcess)
 
-	hedge := startProcess(t, filepath.Join(bin, "hedgekeeper"), env)
+	var hedge *exec.Cmd
+	var originalFill venue.Fill
+	if !crash {
+		hedge = startProcess(t, filepath.Join(bin, "hedgekeeper"), env)
+	}
 
 	if reorg {
 		var snapshot string
@@ -182,6 +560,33 @@ func testLifecycle(t *testing.T, bin string, reorg bool) {
 	fixture.send(t, fixture.borrower, fixture.market, market.PackRequestLoan(
 		priceUnits(1), priceUnits(90), fixture.expiry, big.NewInt(50_000_000), big.NewInt(100_000)))
 	fixture.mine(t, 5)
+	if crash {
+		sentinel := filepath.Join(fixture.dir, "executed")
+		executable, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		helper := startProcess(t, executable, append(env, "FLOOR_TEST_CRASH_SENTINEL="+sentinel), "-test.run=^TestCrashAfterBuy$")
+		waitFor(t, "durable simulated execution", func() bool {
+			_, err := os.Stat(sentinel)
+			return err == nil
+		})
+		if err := helper.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		_ = helper.Wait()
+		before := fixture.purchase(t, 1)
+		if before == nil || before.Fill != nil || len(before.Attempts) != 1 || before.Attempts[0].Quote.Ref != "" {
+			t.Fatalf("crash was outside the venue execution gap: %+v", before)
+		}
+		sim := venue.SimulatedVenue{Store: fixture.db, Scope: fixture.client.Scope}
+		originalFill, err = sim.LookupPurchase(fixture.ctx, before.ID)
+		if err != nil {
+			t.Fatalf("recover execution from venue after crash: %v", err)
+		}
+		hedge = startProcess(t, filepath.Join(bin, "hedgekeeper"), env)
+	}
+
 	for _, id := range []int64{1, 2} {
 		waitFor(t, fmt.Sprintf("loan %d funded", id), func() bool {
 			loan, err := fixture.client.Loan(fixture.ctx, nil, big.NewInt(id))
@@ -199,6 +604,10 @@ func testLifecycle(t *testing.T, bin string, reorg bool) {
 		second.Fill.ExecutionID != second.ID.SimulatedSettlementRef() ||
 		first.Fill.ExecutionID == second.Fill.ExecutionID || len(first.Attempts) != 1 {
 		t.Fatalf("unexpected paired executions: %+v / %+v", first, second)
+	}
+	if crash && (first.Fill.ExecutionID != originalFill.ExecutionID || !first.Fill.FilledAt.Equal(originalFill.FilledAt) ||
+		first.Fill.Premium.Cmp(originalFill.Premium) != 0) {
+		t.Fatal("restarted keeper did not reconcile the original execution")
 	}
 	stopProcess(hedge)
 
@@ -237,6 +646,73 @@ func testLifecycle(t *testing.T, bin string, reorg bool) {
 	balanceAfter := fixture.balance(t, usdc, fixture.borrower)
 	if new(big.Int).Sub(balanceAfter, balanceBefore).Cmp(big.NewInt(25_000_000)) < 0 {
 		t.Fatal("repaid loan payoff was not claimable")
+	}
+}
+
+type crashAfterBuy struct {
+	venue.HedgeVenue
+	sentinel string
+}
+
+func (v crashAfterBuy) Buy(ctx context.Context, id venue.PurchaseID, spec venue.PutSpec, q venue.Quote,
+	deadline time.Time,
+) (venue.Fill, error) {
+	fill, err := v.HedgeVenue.Buy(ctx, id, spec, q, deadline)
+	if err != nil {
+		return fill, fmt.Errorf("execute simulated buy: %w", err)
+	}
+	if err := os.WriteFile(v.sentinel, nil, 0600); err != nil {
+		return fill, fmt.Errorf("signal test execution: %w", err)
+	}
+	// The parent sends SIGKILL while the execution exists only in the venue store.
+	<-ctx.Done()
+	return fill, ctx.Err()
+}
+
+func TestCrashAfterBuy(t *testing.T) {
+	sentinel := os.Getenv("FLOOR_TEST_CRASH_SENTINEL")
+	if sentinel == "" {
+		return
+	}
+	cfg, err := loadConfig(os.Getenv("FLOOR_KEEPER_CONFIG"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	key, err := readKey("FLOOR_TX_KEY_FILE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpcClient, err := ethclient.DialContext(ctx, cfg.RPC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rpcClient.Close()
+	db := store.New(cfg.StatePath)
+	client, err := chain.New(ctx, rpcClient, new(big.Int).SetUint64(cfg.ChainID), common.HexToAddress(cfg.Market),
+		cfg.DeploymentBlock, cfg.RPCTimeout, db, key, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quotes, err := venue.LoadQuotes(cfg.QuoteCSVs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sim := venue.SimulatedVenue{
+		Store: db, Scope: client.Scope, Relay: common.HexToAddress(cfg.Relay), Marks: client,
+		PriceScale: client.PriceScale, Volatility: cfg.Volatility, QuoteTTL: cfg.QuoteTTL,
+		Quotes: quotes, Now: time.Now,
+	}
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	h := worker.Hedge{
+		Requests: worker.Requests{Store: db, Scope: client.Scope, Deployment: client.Deployment},
+		Chain:    client, Venue: crashAfterBuy{sim, sentinel}, VenueTag: venue.SimulatedVenueTag, Account: "simulated",
+		Market: client.Market, ChainID: client.ChainID, Ticker: client.Ticker, Underlying: client.Underlying,
+		PriceScale: client.PriceScale, CallTimeout: cfg.RPCTimeout, SignatureTTL: cfg.SignatureTTL,
+		Now: time.Now, Logger: logger,
+	}
+	if err := loop(ctx, cfg.PollInterval, "hedgekeeper", client, logger, h.Run, nil); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -577,4 +1053,13 @@ func postFixtureMark(t *testing.T, f *anvilFixture, price int64) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func fixtureTxSlot(t *testing.T, f *anvilFixture) string {
+	t.Helper()
+	genesis, err := f.rpc.HeaderByNumber(f.ctx, new(big.Int))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f.client.ChainID.String() + "/" + genesis.Hash().Hex() + "/" + f.treasury.Hex()
 }
