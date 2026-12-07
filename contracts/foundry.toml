@@ -4,7 +4,7 @@ test = "test"
 script = "script"
 out = "out"
 libs = ["lib"]
-solc_version = "0.8.30"
+solc_version = "0.8.39"
 # Verify Cancun opcode support on the target chain before relying on it in production.
 evm_version = "cancun"
 optimizer = true

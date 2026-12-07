@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.30;
+pragma solidity 0.8.39;
 
 /// Testnet-only probe that exercises PUSH0, MCOPY, TSTORE and TLOAD on the target chain.
 /// Run the probe on the target chain before relying on transient storage in production.

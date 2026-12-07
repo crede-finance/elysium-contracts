@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.30;
+pragma solidity 0.8.39;
 
 import {IFloorVault} from "./IFloorVault.sol";
 import {IHedgeAttestor} from "./IHedgeAttestor.sol";

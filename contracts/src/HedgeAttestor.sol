@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.30;
+pragma solidity 0.8.39;
 
 import {IHedgeAttestor} from "./interfaces/IHedgeAttestor.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";

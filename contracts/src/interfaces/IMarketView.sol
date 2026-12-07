@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.30;
+pragma solidity 0.8.39;
 
 /// Source of HyperCore mark prices. The market uses these prices to bound strikes at origination.
 interface IMarketView {

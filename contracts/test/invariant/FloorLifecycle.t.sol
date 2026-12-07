@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.30;
+pragma solidity 0.8.39;
 
 import {FloorFixture} from "../helpers/FloorFixture.sol";
 import {FloorDeployment} from "./FloorHandler.sol";
