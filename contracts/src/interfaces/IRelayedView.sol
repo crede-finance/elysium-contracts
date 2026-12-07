@@ -8,6 +8,7 @@ import {IMarketView} from "./IMarketView.sol";
 /// Two checks limit what a faulty relayer can do with the timestamp. A mark dated after the current block is
 /// rejected, so a relayer cannot pre-date a mark to keep it "fresh" beyond `maxMarkAge`. A mark must be newer than
 /// the stored one, so an old observation cannot overwrite a newer one if transactions land out of order.
+/// A simulated post uses both timestamp fields set to zero. The view stamps it at inclusion.
 interface IRelayedView is IMarketView {
     /// A relayer was added or removed.
     /// @param relayer Relayer address.
@@ -36,6 +37,7 @@ interface IRelayedView is IMarketView {
     /// @param price USD per one whole token, 1e18 fixed point; non-zero.
     /// @param coreBlock HyperCore block height of the observation.
     /// @param coreTimestamp HyperCore timestamp; newer than the stored one and not after the current block.
+    /// Submit zero for both HyperCore fields to stamp a simulated observation at inclusion, with no HyperCore height.
     function postMark(bytes32 underlying, uint256 price, uint64 coreBlock, uint64 coreTimestamp) external;
 
     /// Adds or removes a relayer. Owner only.

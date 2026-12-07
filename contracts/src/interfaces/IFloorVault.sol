@@ -53,6 +53,7 @@ interface IFloorVault is IERC4626 {
     error NotMarket(address caller);
     error MarketAlreadySet();
     error ZeroAddress();
+    error InvalidMarket(address market);
     error InsufficientIdle(uint256 requested, uint256 available);
     error ReservationExceeded(uint256 requested, uint256 reserved);
     error OutstandingExceeded(uint256 requested, uint256 outstanding);
@@ -60,6 +61,8 @@ interface IFloorVault is IERC4626 {
     error NoLoss(uint256 principal, uint256 recovered);
     /// A positive deposit would round down to zero shares.
     error DepositRoundsToZeroShares(uint256 assets);
+    /// A positive share redemption would round down to zero assets.
+    error RedeemRoundsToZeroAssets(uint256 shares);
     /// A transfer moved a different amount than requested. Fee-on-transfer and rebasing tokens are unsupported.
     error TransferAmountMismatch(uint256 expected, uint256 actual);
 

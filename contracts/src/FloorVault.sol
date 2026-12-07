@@ -4,6 +4,7 @@ pragma solidity 0.8.30;
 import {IFloorVault} from "./interfaces/IFloorVault.sol";
 import {ExactTransfer} from "./libraries/ExactTransfer.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
 import {ERC20, IERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {ERC4626} from "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
@@ -11,7 +12,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /// A lender vault whose assets include face-value principal until a loan is repaid or resolved.
-contract FloorVault is IFloorVault, ERC4626, Ownable, ReentrancyGuard {
+contract FloorVault is IFloorVault, ERC4626, Ownable2Step, ReentrancyGuard {
     using ExactTransfer for IERC20;
 
     uint8 private constant SHARE_DECIMALS_OFFSET = 3;
@@ -43,6 +44,7 @@ contract FloorVault is IFloorVault, ERC4626, Ownable, ReentrancyGuard {
     function setMarket(address newMarket) external onlyOwner {
         require(market == address(0), MarketAlreadySet());
         require(newMarket != address(0), ZeroAddress());
+        require(newMarket != address(this), InvalidMarket(newMarket));
         market = newMarket;
         emit MarketSet(newMarket);
     }
@@ -132,9 +134,16 @@ contract FloorVault is IFloorVault, ERC4626, Ownable, ReentrancyGuard {
     function maxRedeem(address owner) public view override(ERC4626, IERC4626) returns (uint256) {
         uint256 shares = balanceOf(owner);
         uint256 liquid = available();
-        if (previewRedeem(shares) <= liquid) return shares;
+        // Share redemption requires available liquidity.
+        // slither-disable-next-line incorrect-equality
+        if (liquid == 0) return 0;
+        uint256 assets = previewRedeem(shares);
+        if (assets <= liquid) return assets > 0 ? shares : 0;
         // Round up to the first share count redeemable for liquid + 1, then exclude it.
-        return _convertToShares(liquid + 1, Math.Rounding.Ceil) - 1;
+        uint256 limit = _convertToShares(liquid + 1, Math.Rounding.Ceil) - 1;
+        // Some asset amounts are skipped when one share is worth more than one base unit.
+        // Round up the share cost of the largest achievable payout to avoid burning excess shares.
+        return previewWithdraw(previewRedeem(limit));
     }
 
     function _decimalsOffset() internal pure override returns (uint8) {
@@ -181,6 +190,9 @@ contract FloorVault is IFloorVault, ERC4626, Ownable, ReentrancyGuard {
         override
         nonReentrant
     {
+        // An explicit zero-amount operation remains valid.
+        // slither-disable-next-line incorrect-equality
+        require(shares == 0 || assets > 0, RedeemRoundsToZeroAssets(shares));
         if (caller != owner) _spendAllowance(owner, caller, shares);
         _burn(owner, shares);
         IERC20(asset()).send(receiver, assets);

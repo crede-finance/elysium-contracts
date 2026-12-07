@@ -8,7 +8,7 @@ import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 contract MockUSDC is ERC20, Ownable {
     constructor(address owner_) ERC20("Mock USDC", "mUSDC") Ownable(owner_) {}
 
-    /// @notice Creates test funds for an account.
+    /// Creates test funds for an account.
     function mint(address account, uint256 amount) external onlyOwner {
         _mint(account, amount);
     }

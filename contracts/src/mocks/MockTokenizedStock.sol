@@ -8,7 +8,7 @@ import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 contract MockTokenizedStock is ERC20, Ownable {
     constructor(address owner_, string memory name_, string memory symbol_) ERC20(name_, symbol_) Ownable(owner_) {}
 
-    /// @notice Creates test collateral for an account.
+    /// Creates test collateral for an account.
     function mint(address account, uint256 amount) external onlyOwner {
         _mint(account, amount);
     }

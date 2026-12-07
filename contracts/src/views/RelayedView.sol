@@ -4,9 +4,11 @@ pragma solidity 0.8.30;
 import {IMarketView} from "../interfaces/IMarketView.sol";
 import {IRelayedView} from "../interfaces/IRelayedView.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 
 /// Testnet market data with an owner-managed relayer allowlist.
-contract RelayedView is IRelayedView, Ownable {
+contract RelayedView is IRelayedView, Ownable2Step {
     /// @inheritdoc IRelayedView
     mapping(address relayer => bool allowed) public isRelayer;
     mapping(bytes32 underlying => Mark observation) private _marks;
@@ -23,11 +25,17 @@ contract RelayedView is IRelayedView, Ownable {
     function postMark(bytes32 underlying, uint256 price, uint64 coreBlock, uint64 coreTimestamp) external {
         require(isRelayer[msg.sender], NotRelayer(msg.sender));
         require(price != 0, ZeroPrice());
-        // The observation must be usable against the market's block clock.
-        // forge-lint: disable-next-line(block-timestamp)
-        require(coreTimestamp <= block.timestamp, MarkFromFuture(coreTimestamp, block.timestamp));
         uint64 previous = _marks[underlying].coreTimestamp;
-        require(coreTimestamp > previous, MarkNotNewer(coreTimestamp, previous));
+        if (coreBlock == 0 && coreTimestamp == 0) {
+            // The testnet simulator stamps the actual inclusion time. Same-second
+            // posts can also be estimated on a head that already contains a mark.
+            coreTimestamp = SafeCast.toUint64(block.timestamp);
+            require(coreTimestamp >= previous, MarkNotNewer(coreTimestamp, previous));
+        } else {
+            // forge-lint: disable-next-line(block-timestamp)
+            require(coreTimestamp <= block.timestamp, MarkFromFuture(coreTimestamp, block.timestamp));
+            require(coreTimestamp > previous, MarkNotNewer(coreTimestamp, previous));
+        }
 
         _marks[underlying] = Mark(price, coreBlock, coreTimestamp);
         emit RelayedMarkPosted(underlying, price, coreBlock, coreTimestamp, msg.sender);

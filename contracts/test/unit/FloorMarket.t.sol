@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
+import {FloorMarket} from "../../src/FloorMarket.sol";
 import {IFloorMarket} from "../../src/interfaces/IFloorMarket.sol";
 import {IFloorVault} from "../../src/interfaces/IFloorVault.sol";
 import {IHedgeAttestor} from "../../src/interfaces/IHedgeAttestor.sol";
@@ -12,7 +13,9 @@ import {PrecompileView} from "../../src/views/PrecompileView.sol";
 import {FloorFixture} from "../helpers/FloorFixture.sol";
 import {FloorDeployment} from "../invariant/FloorHandler.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
+import {Vm} from "forge-std/Vm.sol";
 
 contract FloorMarketTest is FloorFixture {
     uint256 private constant COLLATERAL = 100e18;
@@ -156,6 +159,7 @@ contract FloorMarketTest is FloorFixture {
         _expectFillError(id, fill, IFloorMarket.AttestationExpired.selector);
 
         fill = _fill(id);
+        fill.quantity += 1;
         uint256 cutoff = vm.getBlockTimestamp() + _market.params().requestTimeout;
         vm.warp(cutoff);
         bytes32 digest = _deployment.attestor.fillDigest(fill);
@@ -179,12 +183,143 @@ contract FloorMarketTest is FloorFixture {
         _market.rejectRequest(first);
         _expectFillError(first, _fill(first), IFloorMarket.RequestNotPending.selector);
         assertEq(_vault.reserved(), PRINCIPAL);
-        assertEq(_stock.balanceOf(_borrower), 2 * COLLATERAL);
+        assertEq(_stock.balanceOf(_borrower), COLLATERAL);
+        assertEq(_market.claimableCollateral(_borrower), COLLATERAL);
 
         vm.warp(vm.getBlockTimestamp() + _market.params().requestTimeout + 1);
         _expectFillError(second, _fill(second), IFloorMarket.RequestTimedOut.selector);
         _market.cancelRequest(second);
         assertEq(_vault.reserved(), 0);
+        assertEq(_market.claimableCollateral(_borrower), 2 * COLLATERAL);
+        vm.prank(_borrower);
+        assertEq(_market.claimCollateral(), 2 * COLLATERAL);
+    }
+
+    function test_refundTransferFailureDoesNotBlockReservationRelease() public {
+        uint256 rejected = _request(MAX_PREMIUM);
+        uint256 expired = _request(MAX_PREMIUM);
+        vm.mockCallRevert(
+            address(_stock), abi.encodeCall(_stock.transfer, (_borrower, COLLATERAL)), bytes("borrower frozen")
+        );
+        vm.prank(vm.addr(_deployment.signerKeys[0]));
+        _market.rejectRequest(rejected);
+        vm.warp(vm.getBlockTimestamp() + _market.params().requestTimeout + 1);
+        _market.cancelRequest(expired);
+        assertEq(_vault.reserved(), 0);
+        assertEq(_market.claimableCollateral(_borrower), 2 * COLLATERAL);
+
+        vm.mockCallRevert(
+            address(_stock), abi.encodeCall(_stock.transfer, (_borrower, 2 * COLLATERAL)), bytes("borrower frozen")
+        );
+        vm.prank(_borrower);
+        vm.expectRevert(bytes("borrower frozen"));
+        _market.claimCollateral();
+        assertEq(_market.claimableCollateral(_borrower), 2 * COLLATERAL);
+
+        vm.clearMockedCalls();
+        vm.prank(_borrower);
+        assertEq(_market.claimCollateral(), 2 * COLLATERAL);
+        assertEq(_market.claimableCollateral(_borrower), 0);
+        assertEq(_stock.balanceOf(_borrower), 3 * COLLATERAL);
+    }
+
+    function test_rejectsInvalidDeploymentAndTreasuryAddresses() public {
+        address treasury = _market.hedgeTreasury();
+        vm.expectRevert(IFloorMarket.CollateralIsVaultAsset.selector);
+        _deployMarket(_usdc, TICKER, treasury);
+        vm.expectRevert(IFloorMarket.EmptyUnderlying.selector);
+        _deployMarket(_stock, bytes32(0), treasury);
+        vm.expectRevert(abi.encodeWithSelector(IFloorMarket.InvalidHedgeTreasury.selector, address(_vault)));
+        _deployMarket(_stock, TICKER, address(_vault));
+        address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
+        vm.expectRevert(abi.encodeWithSelector(IFloorMarket.InvalidHedgeTreasury.selector, predicted));
+        _deployMarket(_stock, TICKER, predicted);
+        vm.expectPartialRevert(IFloorMarket.InvalidHedgeTreasury.selector);
+        _market.proposeHedgeTreasury(address(_market));
+        vm.expectPartialRevert(IFloorMarket.InvalidHedgeTreasury.selector);
+        _market.proposeHedgeTreasury(address(_vault));
+    }
+
+    function test_zeroSettlementRequiresAttestationAndPaysFullFloor() public {
+        uint256 id = _request(MAX_PREMIUM);
+        _fund(id);
+        IFloorMarket.Request memory r = _market.getRequest(id);
+        vm.warp(r.expiry);
+        IHedgeAttestor.Settlement memory zero = _settlement(id, 0);
+        vm.expectPartialRevert(IHedgeAttestor.NotEnoughSignatures.selector);
+        _market.settleHedge(id, zero, new bytes[](0));
+        assertFalse(_market.getLoan(id).hedgeSettled);
+
+        _settle(id, 0);
+        assertEq(_market.getLoan(id).payoff, 9000 * UNIT);
+        vm.warp(uint256(r.expiry) + r.terms.gracePeriod + 1);
+        _market.startAuction(id);
+        assertEq(_market.auctionPrice(id), 0);
+        _market.buy(id);
+        _market.resolve(id);
+        assertEq(_market.getLoan(id).vaultReceived, _market.getLoan(id).repayment);
+        assertEq(_market.claimable(_borrower), 9000 * UNIT - _market.getLoan(id).repayment);
+    }
+
+    function test_zeroPayoffAfterResolutionEmitsSettlementOnly() public {
+        uint256 id = _request(MAX_PREMIUM);
+        _fund(id);
+        IFloorMarket.Request memory r = _market.getRequest(id);
+        vm.warp(uint256(r.expiry) + r.terms.settlementDeadline + 1);
+        _market.startAuction(id);
+        vm.warp(vm.getBlockTimestamp() + r.terms.auctionDuration);
+        _market.buy(id);
+        _market.resolve(id);
+        uint256 received = _market.getLoan(id).vaultReceived;
+
+        vm.recordLogs();
+        _settle(id, STRIKE);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        assertEq(logs[0].topics[0], IFloorMarket.HedgeSettled.selector);
+        assertTrue(_market.getLoan(id).hedgeSettled);
+        assertEq(_market.getLoan(id).vaultReceived, received);
+    }
+
+    function _deployMarket(IERC20Metadata stock, bytes32 ticker, address treasury) private {
+        new FloorMarket(
+            address(this),
+            _deployment.guardian,
+            treasury,
+            stock,
+            ticker,
+            _vault,
+            _deployment.attestor,
+            _deployment.relayedView,
+            defaultParams()
+        );
+    }
+
+    function test_thirdPartyRepaymentSucceedsWhenBorrowerCannotReceiveCollateral() public {
+        uint256 id = _request(MAX_PREMIUM);
+        _fund(id);
+        uint256 repayment = _market.getLoan(id).repayment;
+        uint256 vaultBefore = _usdc.balanceOf(address(_vault));
+        _usdc.mint(address(this), repayment);
+        bytes memory transfer = abi.encodeCall(_stock.transfer, (_borrower, COLLATERAL));
+        vm.mockCallRevert(address(_stock), transfer, bytes("borrower frozen"));
+
+        _market.repay(id);
+        assertEq(uint256(_market.getLoan(id).status), uint256(IFloorMarket.LoanStatus.Repaid));
+        assertEq(_usdc.balanceOf(address(_vault)), vaultBefore + repayment);
+        assertEq(_vault.outstandingPrincipal(), 0);
+        assertEq(_market.claimableCollateral(_borrower), COLLATERAL);
+        assertEq(_market.claimableCollateral(address(this)), 0);
+
+        vm.prank(_borrower);
+        vm.expectRevert(bytes("borrower frozen"));
+        _market.claimCollateral();
+        assertEq(_market.claimableCollateral(_borrower), COLLATERAL);
+
+        vm.clearMockedCalls();
+        vm.prank(_borrower);
+        assertEq(_market.claimCollateral(), COLLATERAL);
+        assertEq(_stock.balanceOf(_borrower), 3 * COLLATERAL);
     }
 
     function test_repayAtGraceEndUsesSnapshotAndCreditsHeldSettlement() public {
@@ -209,6 +344,9 @@ contract FloorMarketTest is FloorFixture {
         _usdc.mint(address(this), repayment);
         _market.repay(id);
         assertEq(_vault.outstandingPrincipal(), 0);
+        assertEq(_market.claimableCollateral(_borrower), COLLATERAL);
+        vm.prank(_borrower);
+        assertEq(_market.claimCollateral(), COLLATERAL);
         assertEq(_stock.balanceOf(_borrower), 3 * COLLATERAL);
         assertEq(_market.claimable(_borrower), 1000 * UNIT);
         vm.prank(_borrower);

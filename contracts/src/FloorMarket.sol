@@ -8,6 +8,7 @@ import {IMarketView} from "./interfaces/IMarketView.sol";
 import {ExactTransfer} from "./libraries/ExactTransfer.sol";
 import {FloorMath} from "./libraries/FloorMath.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -22,7 +23,7 @@ import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 // forge-lint: disable-start(reentrancy-events)
 
 /// Orchestrates fixed-term loans, hedge settlement and auctions for one specified collateral asset.
-contract FloorMarket is IFloorMarket, Ownable, Pausable, ReentrancyGuard {
+contract FloorMarket is IFloorMarket, Ownable2Step, Pausable, ReentrancyGuard {
     using ExactTransfer for IERC20;
     using SafeERC20 for IERC20;
 
@@ -38,6 +39,8 @@ contract FloorMarket is IFloorMarket, Ownable, Pausable, ReentrancyGuard {
     IHedgeAttestor public immutable attestor;
     /// @inheritdoc IFloorMarket
     uint256 public immutable priceScale;
+    /// @inheritdoc IFloorMarket
+    uint256 public immutable deploymentBlock;
 
     /// @inheritdoc IFloorMarket
     IMarketView public marketView;
@@ -52,6 +55,8 @@ contract FloorMarket is IFloorMarket, Ownable, Pausable, ReentrancyGuard {
 
     /// @inheritdoc IFloorMarket
     mapping(address account => uint256 amount) public claimable;
+    /// @inheritdoc IFloorMarket
+    mapping(address account => uint256 amount) public claimableCollateral;
     /// @inheritdoc IFloorMarket
     mapping(bytes32 digest => bool consumed) public fillUsed;
     /// @inheritdoc IFloorMarket
@@ -78,6 +83,10 @@ contract FloorMarket is IFloorMarket, Ownable, Pausable, ReentrancyGuard {
             ZeroAddress()
         );
         IERC20Metadata asset = IERC20Metadata(vault_.asset());
+        require(address(collateral_) != address(asset), CollateralIsVaultAsset());
+        require(underlying_ != bytes32(0), EmptyUnderlying());
+        require(treasury_ != address(vault_) && treasury_ != address(this), InvalidHedgeTreasury(treasury_));
+        deploymentBlock = block.number;
         collateralToken = collateral_;
         usdc = asset;
         underlying = underlying_;
@@ -165,7 +174,8 @@ contract FloorMarket is IFloorMarket, Ownable, Pausable, ReentrancyGuard {
         Request storage request = _pendingRequest(requestId);
         request.status = RequestStatus.Rejected;
         emit RequestRejected(requestId, msg.sender);
-        _releaseCollateral(request);
+        _creditCollateral(requestId, request);
+        vault.release(request.principal);
     }
 
     /// @inheritdoc IFloorMarket
@@ -175,7 +185,8 @@ contract FloorMarket is IFloorMarket, Ownable, Pausable, ReentrancyGuard {
         require(block.timestamp > cutoff, RequestNotTimedOut(requestId, cutoff));
         request.status = RequestStatus.Cancelled;
         emit RequestCancelled(requestId);
-        _releaseCollateral(request);
+        _creditCollateral(requestId, request);
+        vault.release(request.principal);
     }
 
     /// @inheritdoc IFloorMarket
@@ -189,11 +200,11 @@ contract FloorMarket is IFloorMarket, Ownable, Pausable, ReentrancyGuard {
         loan.status = LoanStatus.Repaid;
         loan.vaultReceived = repayment;
         _credit(request.borrower, loanId, loan.payoff);
+        _creditCollateral(loanId, request);
 
         emit LoanRepaid(loanId, msg.sender, repayment);
         usdc.pull(msg.sender, repayment);
         _payVault(request.principal, request.principal, repayment - request.principal);
-        collateralToken.send(request.borrower, request.collateral);
     }
 
     /// @inheritdoc IFloorMarket
@@ -223,7 +234,7 @@ contract FloorMarket is IFloorMarket, Ownable, Pausable, ReentrancyGuard {
         uint256 toVault = 0;
         if (loan.status == LoanStatus.Repaid) {
             _credit(request.borrower, loanId, payoff);
-        } else if (loan.status == LoanStatus.Resolved) {
+        } else if (loan.status == LoanStatus.Resolved && payoff != 0) {
             uint256 toBorrower;
             (toVault, toBorrower) = FloorMath.lateRecovery(payoff, loan.repayment, loan.vaultReceived);
             loan.vaultReceived += toVault;
@@ -294,6 +305,15 @@ contract FloorMarket is IFloorMarket, Ownable, Pausable, ReentrancyGuard {
     }
 
     /// @inheritdoc IFloorMarket
+    function claimCollateral() external nonReentrant returns (uint256 amount) {
+        amount = claimableCollateral[msg.sender];
+        require(amount != 0, NothingToClaim(msg.sender));
+        delete claimableCollateral[msg.sender];
+        emit CollateralClaimed(msg.sender, amount);
+        collateralToken.send(msg.sender, amount);
+    }
+
+    /// @inheritdoc IFloorMarket
     function setParams(Params calldata newParams) external onlyOwner {
         _setParams(newParams);
     }
@@ -307,6 +327,10 @@ contract FloorMarket is IFloorMarket, Ownable, Pausable, ReentrancyGuard {
     // A zero proposal explicitly cancels the handover.
     // forge-lint: disable-next-line(missing-zero-check)
     function proposeHedgeTreasury(address newHedgeTreasury) external onlyOwner {
+        require(
+            newHedgeTreasury != address(vault) && newHedgeTreasury != address(this),
+            InvalidHedgeTreasury(newHedgeTreasury)
+        );
         pendingHedgeTreasury = newHedgeTreasury;
         emit HedgeTreasuryProposed(newHedgeTreasury);
     }
@@ -353,9 +377,10 @@ contract FloorMarket is IFloorMarket, Ownable, Pausable, ReentrancyGuard {
         require(!loan.sold, AlreadySold(loanId));
         Request storage request = _requests[loanId];
         Terms storage terms = request.terms;
-        uint256 lotValue = FloorMath.lotValue(request.collateral, loan.referencePrice, priceScale);
         return FloorMath.auctionPrice(
-            lotValue,
+            request.collateral,
+            loan.referencePrice,
+            priceScale,
             terms.auctionStartBps,
             terms.auctionFloorBps,
             block.timestamp - loan.auctionStartedAt,
@@ -469,9 +494,9 @@ contract FloorMarket is IFloorMarket, Ownable, Pausable, ReentrancyGuard {
         return uint256(request.expiry) + request.terms.gracePeriod;
     }
 
-    function _releaseCollateral(Request storage request) private {
-        vault.release(request.principal);
-        collateralToken.send(request.borrower, request.collateral);
+    function _creditCollateral(uint256 requestId, Request storage request) private {
+        claimableCollateral[request.borrower] += request.collateral;
+        emit CollateralClaimableCredited(request.borrower, requestId, request.collateral);
     }
 
     function _credit(address borrower, uint256 loanId, uint256 amount) private {

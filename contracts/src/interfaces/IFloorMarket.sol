@@ -21,12 +21,13 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 /// Marks bound new strikes only. No function that acts on an open loan reads the market view, so a stale or wrong
 /// feed can stop new loans and cannot liquidate anyone.
 ///
-/// Exit paths. `repay`, `cancelRequest` and `claim` read no pause flag, no mark and no attestor state. This is
+/// Exit paths. `repay`, `cancelRequest`, `claim` and `claimCollateral` read no pause flag, no mark and no attestor state. This is
 /// structural (those functions do not touch them), not a list of exemptions that a later change could forget.
 ///
 /// Pull payments. USDC owed to a borrower (auction surplus, put payoff) is credited to `claimable` and withdrawn
 /// with `claim`, never pushed. Settlement and resolution therefore cannot be blocked by a receiver that reverts
-/// or that the token refuses to pay.
+/// or that the token refuses to pay. Repayment, rejection and cancellation credit collateral to
+/// `claimableCollateral`, keeping repayments and reservation releases independent of collateral delivery.
 ///
 /// Bad debt is a principal shortfall. The default waterfall pays principal, then interest, then the borrower.
 /// The vault never counted unearned interest as an asset, so unpaid interest is forgone income, not a loss.
@@ -193,6 +194,8 @@ interface IFloorMarket {
     /// A payoff arrived after resolution and was routed to the vault first, then the borrower.
     event LateRecovery(uint256 indexed loanId, uint256 toVault, uint256 toBorrower);
     event ClaimableCredited(address indexed account, uint256 indexed loanId, uint256 amount);
+    event CollateralClaimableCredited(address indexed account, uint256 indexed requestId, uint256 amount);
+    event CollateralClaimed(address indexed account, uint256 amount);
     event Claimed(address indexed account, uint256 amount);
     event ParamsSet(Params params);
     event MarketViewSet(address indexed marketView);
@@ -206,6 +209,9 @@ interface IFloorMarket {
     error ZeroAddress();
     error ZeroAmount();
     error InvalidParams();
+    error CollateralIsVaultAsset();
+    error EmptyUnderlying();
+    error InvalidHedgeTreasury(address treasury);
     error NotAttestorSigner(address caller);
     error NotGuardian(address caller);
     error NotPendingHedgeTreasury(address caller);
@@ -286,18 +292,18 @@ interface IFloorMarket {
     /// @param signatures Attestor signatures in ascending signer order.
     function fundLoan(uint256 requestId, IHedgeAttestor.Fill calldata fill, bytes[] calldata signatures) external;
 
-    /// Declines a pending request: returns the collateral to the borrower and releases the reservation.
+    /// Declines a pending request: credits collateral to the borrower and releases the reservation.
     /// Attestor signers only.
     /// @param requestId Request to reject.
     function rejectRequest(uint256 requestId) external;
 
     /// Expires a pending request strictly after `requestedAt + requestTimeout`. Callable by anyone.
-    /// Marks the request Cancelled, releases the reservation and returns collateral to the recorded borrower.
+    /// Marks the request Cancelled, releases the reservation and credits collateral to the recorded borrower.
     /// Never blocked by pause, the feed or the attestor.
     /// @param requestId Request to cancel.
     function cancelRequest(uint256 requestId) external;
 
-    /// Repays an active loan in full and returns the collateral to the borrower. Callable by anyone, who pays.
+    /// Repays an active loan in full and credits collateral to the borrower. Callable by anyone, who pays.
     /// Open until `expiry + gracePeriod`. Never blocked by pause, the feed or the attestor. Early repayment
     /// pays the full fixed amount.
     /// @param loanId Loan to repay.
@@ -305,7 +311,7 @@ interface IFloorMarket {
 
     /// Records the put's settlement after expiry and pulls the payoff from the hedge treasury. Callable by
     /// anyone, once per loan. Requires `settlement.market == address(this)`, `settlement.loanId == loanId`,
-    /// `expiry <= settledAt <= now` and `now <= validUntil`.
+    /// `expiry <= settledAt <= now` and `now <= validUntil`. An attested zero price pays the full floor value.
     ///
     /// The payoff is computed on-chain from the attested price and the loan's own collateral and strike. The
     /// signers attest one number, the settlement price, which can be checked against the venue's public record;
@@ -350,6 +356,10 @@ interface IFloorMarket {
     /// Withdraws the caller's claimable USDC. Never blocked.
     /// @return amount USDC sent.
     function claim() external returns (uint256 amount);
+
+    /// Withdraws the caller's collateral credit from repaid loans and cancelled or rejected requests.
+    /// @return amount Collateral withdrawn, in collateral token base units.
+    function claimCollateral() external returns (uint256 amount);
 
     /// Replaces the parameters. Owner only. Applies to new requests only.
     /// @param newParams Range-checked parameters.
@@ -396,6 +406,10 @@ interface IFloorMarket {
     /// @param account Account to query.
     /// @return USDC the account may claim.
     function claimable(address account) external view returns (uint256);
+
+    /// @param account Account to query.
+    /// @return Collateral the account may claim.
+    function claimableCollateral(address account) external view returns (uint256);
 
     /// @return Current parameters.
     function params() external view returns (Params memory);
@@ -444,6 +458,9 @@ interface IFloorMarket {
 
     /// @return Account the owner proposed as the next hedge treasury; zero when there is no proposal.
     function pendingHedgeTreasury() external view returns (address);
+
+    /// @return Block height at which this market was created.
+    function deploymentBlock() external view returns (uint256);
 
     /// @return Divisor from `FloorMath.priceScale`, fixed at construction from both tokens' decimals.
     function priceScale() external view returns (uint256);

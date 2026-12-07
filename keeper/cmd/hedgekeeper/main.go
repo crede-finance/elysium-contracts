@@ -1,12 +1,12 @@
-// Command hedgekeeper is a placeholder for hedge execution.
+// Command hedgekeeper runs the Floor hedgekeeper service.
 package main
 
 import (
 	"os"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/buildinfo"
+	"github.com/crede-finance/elysium-contracts/keeper/internal/command"
 )
 
 func main() {
-	os.Exit(buildinfo.Run("hedgekeeper", os.Stderr))
+	os.Exit(command.Main("hedgekeeper"))
 }

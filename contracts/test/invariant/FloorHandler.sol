@@ -57,10 +57,10 @@ contract FloorHandler is Test {
     uint256 internal constant TREASURY_COUNT = 3;
     uint256 internal constant SIGNER_KEY_COUNT = 3;
     uint256 internal constant UNKNOWN_SIGNER_KEY = 0xBADC0DE;
-    uint256 internal constant VALID_FILL_VARIANTS = 5;
-    uint256 internal constant FILL_VARIANTS = 16;
+    uint256 internal constant VALID_FILL_VARIANTS = 6;
+    uint256 internal constant FILL_VARIANTS = 18;
     uint256 internal constant VALID_SETTLEMENT_VARIANTS = 4;
-    uint256 internal constant SETTLEMENT_VARIANTS = 11;
+    uint256 internal constant SETTLEMENT_VARIANTS = 12;
 
     IFloorMarket public immutable MARKET;
     IFloorVault public immutable VAULT;
@@ -74,7 +74,6 @@ contract FloorHandler is Test {
     bytes32 public immutable UNDERLYING;
     uint256 public immutable SCALE;
     uint256 public immutable USDC_UNIT;
-    uint256 public immutable SHARE_UNIT;
 
     address[] internal _actors;
     // Candidate hedge treasuries are kept apart from the actors. I8 measures the premium as the treasury's
@@ -158,7 +157,6 @@ contract FloorHandler is Test {
         UNDERLYING = d.market.underlying();
         SCALE = FloorMath.priceScale(COLLATERAL.decimals(), USDC.decimals());
         USDC_UNIT = 10 ** USDC.decimals();
-        SHARE_UNIT = 10 ** d.vault.decimals();
         borrowCeiling =
             _max(d.market.params().borrowCap, d.market.outstandingPrincipal() + d.market.reservedPrincipal());
         _acceptedTreasury = d.market.hedgeTreasury();
@@ -180,15 +178,18 @@ contract FloorHandler is Test {
 
     modifier tracked(bytes32 action) {
         ++calls[action];
-        uint256 priceBefore = sharePrice();
-        uint256 collateralBefore = COLLATERAL.balanceOf(address(MARKET));
+        uint256[3] memory beforeAction =
+            [VAULT.totalAssets(), VAULT.totalSupply(), COLLATERAL.balanceOf(address(MARKET))];
         vm.recordLogs();
         _;
-        _afterAction(priceBefore, collateralBefore);
+        _afterAction(beforeAction[0], beforeAction[1], beforeAction[2]);
     }
 
-    function _afterAction(uint256 priceBefore, uint256 collateralBefore) internal {
-        if (sharePrice() < priceBefore && !_badDebtEmitted()) sharePriceFellWithoutBadDebt = true;
+    function _afterAction(uint256 assetsBefore, uint256 sharesBefore, uint256 collateralBefore) internal {
+        // The handler bounds amounts well below the range where these products can overflow.
+        uint256 afterPrice = (VAULT.totalAssets() + 1) * (sharesBefore + 1000);
+        uint256 beforePrice = (assetsBefore + 1) * (VAULT.totalSupply() + 1000);
+        if (afterPrice < beforePrice && !_badDebtEmitted()) sharePriceFellWithoutBadDebt = true;
 
         uint256 collateralAfter = COLLATERAL.balanceOf(address(MARKET));
         if (collateralAfter + _collateralOut != collateralBefore + _collateralIn) collateralMovementMismatch = true;
@@ -252,6 +253,27 @@ contract FloorHandler is Test {
         vm.stopPrank();
     }
 
+    function mint(uint256 actorSeed, uint256 shares) external tracked("mint") {
+        address lender = _actor(actorSeed);
+        uint256 limit = VAULT.maxMint(lender);
+        if (limit == 0) return;
+        shares = bound(shares, 1, limit);
+        uint256 assets = VAULT.previewMint(shares);
+        _give(USDC, lender, assets);
+        vm.startPrank(lender);
+        USDC.forceApprove(address(VAULT), assets);
+        VAULT.mint(shares, lender);
+        vm.stopPrank();
+    }
+
+    function donateUSDC(uint256 actorSeed, uint256 amountSeed, bool toVault) external tracked("donateUSDC") {
+        address donor = _actor(actorSeed);
+        uint256 amount = bound(amountSeed, 1, 10_000 * USDC_UNIT);
+        _give(USDC, donor, amount);
+        vm.prank(donor);
+        USDC.safeTransfer(toVault ? address(VAULT) : address(MARKET), amount);
+    }
+
     function withdraw(uint256 actorSeed, uint256 amount) external tracked("withdraw") {
         address lender = _actor(actorSeed);
         uint256 limit = VAULT.maxWithdraw(lender);
@@ -269,10 +291,12 @@ contract FloorHandler is Test {
         uint256 limit = VAULT.maxRedeem(lender);
         if (limit == 0) return;
         shares = bound(shares, 1, limit);
+        bool zeroAssets = VAULT.previewRedeem(shares) == 0;
         vm.prank(lender);
-        try VAULT.redeem(shares, lender, lender) {}
-        catch {
-            withdrawReverted = true;
+        try VAULT.redeem(shares, lender, lender) {
+            if (zeroAssets) withdrawReverted = true;
+        } catch {
+            if (!zeroAssets) withdrawReverted = true;
         }
     }
 
@@ -325,7 +349,7 @@ contract FloorHandler is Test {
         uint64 expiry = uint64(block.timestamp + bound(termSeed, p.minTerm / 2, uint256(p.maxTerm) + 1 hours));
         uint256 cap = FloorMath.maxRepayment(FloorMath.floorValue(collateral, strike, SCALE), p.bufferBps);
         uint256 principal = cap * bound(principalSeed, 100, 10_050) / BPS;
-        uint256 maxPremium = principal * bound(premiumSeed, 0, 2000) / BPS;
+        uint256 maxPremium = principal * bound(premiumSeed, 0, 11_000) / BPS;
         if (collateral == 0) return;
 
         _requestLoan(borrower, collateral, strike, expiry, principal, maxPremium);
@@ -382,7 +406,14 @@ contract FloorHandler is Test {
             validUntil: uint64(block.timestamp + 60),
             signerSetEpoch: ATTESTOR.signerSetEpoch()
         });
-        if (variant == 5) fill.strike += 1;
+        if (variant == 5) fill.quantity += 1;
+        if (variant == 16) fill.strike += 1;
+        if (variant == 17) {
+            if (r.maxPremium < r.principal) return;
+            fill.premium = r.principal;
+        } else if (variant < VALID_FILL_VARIANTS && fill.premium >= r.principal) {
+            fill.premium = r.principal - 1;
+        }
         if (variant == 6) fill.expiry += 1;
         if (variant == 7) fill.underlying = bytes32("WRONG");
         if (variant == 8) fill.quantity -= 1;
@@ -423,15 +454,20 @@ contract FloorHandler is Test {
         if (++executionFundedCount[fill.venue][fill.executionId] > 1) executionUsedTwice = true;
     }
 
-    function rejectRequest(uint256 idSeed) external tracked("rejectRequest") {
+    function rejectRequest(uint256 idSeed, uint256 signerSeed) external tracked("rejectRequest") {
         if (_ids.length == 0) return;
         uint256 id = _id(idSeed);
         IFloorMarket.Request memory r = MARKET.getRequest(id);
-        uint256 balanceBefore = COLLATERAL.balanceOf(r.borrower);
-        vm.prank(vm.addr(_keys[0]));
+        uint256 creditBefore = MARKET.claimableCollateral(r.borrower);
+        address signer = vm.addr(_keys[signerSeed % SIGNER_KEY_COUNT]);
+        bool authorized = ATTESTOR.isSigner(signer) && r.status == IFloorMarket.RequestStatus.Pending;
+        vm.prank(signer);
         try MARKET.rejectRequest(id) {
-            _recordCollateralExit(id, r.borrower, balanceBefore, r.collateral);
-        } catch {}
+            if (!authorized) illegalTransition = true;
+            _recordCollateralCredit(id, r, creditBefore);
+        } catch {
+            if (authorized) illegalTransition = true;
+        }
     }
 
     function cancelRequest(uint256 idSeed) external tracked("cancelRequest") {
@@ -439,14 +475,19 @@ contract FloorHandler is Test {
         uint256 id = _id(idSeed);
         IFloorMarket.Request memory r = MARKET.getRequest(id);
         bool timedOut = block.timestamp > uint256(r.requestedAt) + r.terms.requestTimeout;
-        uint256 balanceBefore = COLLATERAL.balanceOf(r.borrower);
+        uint256 creditBefore = MARKET.claimableCollateral(r.borrower);
         // The handler itself is neither the borrower nor a signer.
         try MARKET.cancelRequest(id) {
             if (!timedOut) earlyExpiryAccepted = true;
-            _recordCollateralExit(id, r.borrower, balanceBefore, r.collateral);
+            _recordCollateralCredit(id, r, creditBefore);
         } catch {
             if (timedOut && r.status == IFloorMarket.RequestStatus.Pending) expiryReverted = true;
         }
+    }
+
+    function _recordCollateralCredit(uint256 id, IFloorMarket.Request memory r, uint256 creditBefore) private {
+        ++collateralExits[id];
+        if (MARKET.claimableCollateral(r.borrower) != creditBefore + r.collateral) collateralMovementMismatch = true;
     }
 
     // Loans
@@ -468,19 +509,19 @@ contract FloorHandler is Test {
         address payer = _actor(payerSeed);
         _give(USDC, payer, loan.repayment);
         bool windowOpen = block.timestamp <= uint256(r.expiry) + r.terms.gracePeriod;
-        uint256 balanceBefore = COLLATERAL.balanceOf(r.borrower);
+        uint256 creditBefore = MARKET.claimableCollateral(r.borrower);
         vm.startPrank(payer);
         USDC.forceApprove(address(MARKET), loan.repayment);
         try MARKET.repay(id) {
             if (!windowOpen) lateRepayAccepted = true;
-            _recordCollateralExit(id, r.borrower, balanceBefore, r.collateral);
+            _recordCollateralCredit(id, r, creditBefore);
         } catch {
             if (windowOpen) repayReverted = true;
         }
         vm.stopPrank();
     }
 
-    /// Variants 0 to 3 are well formed and succeed once the loan has expired. Variants 4 to 10 each break one
+    /// Variants 0 to 3 are well formed and succeed once the loan has expired. Variants 4 to 11 each break one
     /// rule and must never be accepted. The treasury is funded and approved in every case, so an invalid
     /// settlement can only be stopped by the market's own checks, not by a missing balance.
     function settleHedge(uint256 idSeed, uint256 priceSeed, uint256 variant) external tracked("settleHedge") {
@@ -506,15 +547,16 @@ contract FloorHandler is Test {
         if (variant == 7) settlement.validUntil = uint64(block.timestamp - 1);
         if (variant == 9) --settlement.signerSetEpoch;
         if (variant == 10) settlement.market = address(this);
+        if (variant == 0 || variant == 11) settlement.settlementPrice = 0;
 
         address treasury = MARKET.hedgeTreasury();
-        uint256 payoff = FloorMath.payoff(r.collateral, r.strike, price, SCALE);
+        uint256 payoff = FloorMath.payoff(r.collateral, r.strike, settlement.settlementPrice, SCALE);
         _give(USDC, treasury, payoff);
         vm.startPrank(treasury);
         USDC.forceApprove(address(MARKET), payoff);
         vm.stopPrank();
 
-        bytes[] memory signatures = _sign(ATTESTOR.settlementDigest(settlement), variant == 8);
+        bytes[] memory signatures = _sign(ATTESTOR.settlementDigest(settlement), variant == 8 || variant == 11);
         try MARKET.settleHedge(id, settlement, signatures) {
             if (variant >= VALID_SETTLEMENT_VARIANTS) invalidSettlementAccepted = true;
             if (++settledCount[id] > 1) hedgeSettledTwice = true;
@@ -568,6 +610,22 @@ contract FloorHandler is Test {
         try MARKET.claim() {}
         catch {
             if (owed) claimReverted = true;
+        }
+    }
+
+    function claimCollateral(uint256 actorSeed) external tracked("claimCollateral") {
+        address account = _actor(actorSeed);
+        uint256 owed = MARKET.claimableCollateral(account);
+        uint256 balanceBefore = COLLATERAL.balanceOf(account);
+        vm.prank(account);
+        try MARKET.claimCollateral() returns (uint256 amount) {
+            _collateralOut = amount;
+            if (amount != owed || COLLATERAL.balanceOf(account) != balanceBefore + owed) {
+                collateralMovementMismatch = true;
+            }
+            if (MARKET.claimableCollateral(account) != 0) collateralMovementMismatch = true;
+        } catch {
+            if (owed != 0) claimReverted = true;
         }
     }
 
@@ -686,10 +744,6 @@ contract FloorHandler is Test {
     }
 
     // Views used by the invariants
-
-    function sharePrice() public view returns (uint256) {
-        return VAULT.convertToAssets(SHARE_UNIT);
-    }
 
     /// Largest repayment the loan's own terms allow (I4).
     function repaymentCap(uint256 id) external view returns (uint256) {

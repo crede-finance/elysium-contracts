@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
+import {FloorMarket} from "../../src/FloorMarket.sol";
 import {FloorVault} from "../../src/FloorVault.sol";
+import {IFloorMarket} from "../../src/interfaces/IFloorMarket.sol";
 import {IFloorVault} from "../../src/interfaces/IFloorVault.sol";
 import {IHedgeAttestor} from "../../src/interfaces/IHedgeAttestor.sol";
 import {IMarketView} from "../../src/interfaces/IMarketView.sol";
@@ -64,6 +66,7 @@ contract FloorComponentsTest is FloorFixture {
         assertEq(d.vault.maxWithdraw(address(this)), 4000 * UNIT);
         uint256 maxRedeem = d.vault.maxRedeem(address(this));
         assertEq(d.vault.previewRedeem(maxRedeem), 4000 * UNIT);
+        assertEq(maxRedeem, d.vault.previewWithdraw(4000 * UNIT));
         vm.expectPartialRevert(ERC4626.ERC4626ExceededMaxRedeem.selector);
         d.vault.redeem(maxRedeem + 1, address(this), address(this));
         vm.expectPartialRevert(ERC4626.ERC4626ExceededMaxWithdraw.selector);
@@ -71,6 +74,66 @@ contract FloorComponentsTest is FloorFixture {
         d.vault.withdraw(4000 * UNIT, address(this), address(this));
         assertEq(d.vault.available(), 0);
         assertEq(d.vault.idle(), d.vault.reserved());
+        assertEq(d.vault.maxRedeem(address(this)), 0);
+    }
+
+    function test_vaultRejectsZeroAssetRedemptionAndSelfMarket() public {
+        MockUSDC token = MockUSDC(address(d.market.usdc()));
+        FloorVault vault = new FloorVault(address(this), token, 1000 * UNIT);
+        vm.expectPartialRevert(IFloorVault.InvalidMarket.selector);
+        vault.setMarket(address(vault));
+        token.mint(address(this), UNIT);
+        token.approve(address(vault), UNIT);
+        uint256 shares = vault.deposit(UNIT, address(this));
+        vm.expectRevert(abi.encodeWithSelector(IFloorVault.RedeemRoundsToZeroAssets.selector, 999));
+        vault.redeem(999, address(this), address(this));
+        assertEq(vault.balanceOf(address(this)), shares);
+    }
+
+    function test_marketRejectsFeeOnTransferCollateralAndRollsBackReservation() public {
+        TransferFeeToken stock = new TransferFeeToken();
+        MockUSDC token = MockUSDC(address(d.market.usdc()));
+        FloorVault vault = new FloorVault(address(this), token, 100_000 * UNIT);
+        FloorMarket market = new FloorMarket(
+            address(this),
+            d.guardian,
+            d.market.hedgeTreasury(),
+            stock,
+            TICKER,
+            vault,
+            d.attestor,
+            d.relayedView,
+            defaultParams()
+        );
+        vault.setMarket(address(market));
+        token.mint(address(this), 10_000 * UNIT);
+        token.approve(address(vault), 10_000 * UNIT);
+        vault.deposit(10_000 * UNIT, address(this));
+        vm.prank(d.relayer);
+        d.relayedView.postMark(TICKER, 100e18, 1, uint64(vm.getBlockTimestamp()));
+
+        stock.approve(address(market), 100e18);
+        stock.setFee(TransferFeeToken.Fee.Recipient);
+        vm.expectRevert(abi.encodeWithSelector(IFloorMarket.TransferAmountMismatch.selector, 100e18, 100e18 - 1));
+        market.requestLoan(100e18, 90e18, uint64(vm.getBlockTimestamp() + 7 days), 8000 * UNIT, 125 * UNIT);
+        assertEq(market.nextRequestId(), 1);
+        assertEq(stock.balanceOf(address(market)), 0);
+        assertEq(vault.reserved(), 0);
+    }
+
+    function test_vaultOwnershipRequiresAcceptance() public {
+        FloorVault vault = FloorVault(address(d.vault));
+        address successor = makeAddr("successor");
+        vault.transferOwnership(successor);
+        assertEq(vault.owner(), address(this));
+        assertEq(vault.pendingOwner(), successor);
+        vm.prank(successor);
+        vm.expectPartialRevert(Ownable.OwnableUnauthorizedAccount.selector);
+        vault.setSupplyCap(0);
+        vm.prank(successor);
+        vault.acceptOwnership();
+        assertEq(vault.owner(), successor);
+        assertEq(vault.pendingOwner(), address(0));
     }
 
     function test_relayOrderingAndStub() public {
@@ -367,6 +430,50 @@ contract FloorComponentsTest is FloorFixture {
         vm.chainId(otherChain);
         vm.expectPartialRevert(IHedgeAttestor.NotASigner.selector);
         d.attestor.verifyFill(fill, signatures);
+    }
+
+    function testFuzz_settlementBindsChainAndPriceAtThreshold(uint256 settlementPrice, uint64 otherChain, uint8 count)
+        public
+    {
+        vm.assume(otherChain != block.chainid);
+        uint256 threshold = bound(count, 2, 3);
+        uint256[] memory keys = d.signerKeys;
+        address[] memory signers = new address[](keys.length);
+        for (uint256 i = 0; i < keys.length; ++i) {
+            for (uint256 j = i; j > 0 && vm.addr(keys[j - 1]) > vm.addr(keys[j]); --j) {
+                (keys[j - 1], keys[j]) = (keys[j], keys[j - 1]);
+            }
+        }
+        for (uint256 i = 0; i < keys.length; ++i) {
+            signers[i] = vm.addr(keys[i]);
+        }
+        d.attestor.setSigners(signers, threshold);
+        IHedgeAttestor.Settlement memory settlement = IHedgeAttestor.Settlement({
+            market: address(d.market),
+            loanId: 1,
+            settlementPrice: settlementPrice,
+            settledAt: 10_000,
+            validUntil: 10_001,
+            signerSetEpoch: d.attestor.signerSetEpoch()
+        });
+        bytes32 digest = d.attestor.settlementDigest(settlement);
+        bytes[] memory signatures = new bytes[](threshold);
+        bytes[] memory insufficient = new bytes[](threshold - 1);
+        for (uint256 i = 0; i < threshold; ++i) {
+            signatures[i] = _signature(keys[i], digest);
+            if (i < insufficient.length) insufficient[i] = signatures[i];
+        }
+        vm.expectPartialRevert(IHedgeAttestor.NotEnoughSignatures.selector);
+        d.attestor.verifySettlement(settlement, insufficient);
+        assertEq(d.attestor.verifySettlement(settlement, signatures), digest);
+
+        settlement.settlementPrice = ~settlementPrice;
+        vm.expectPartialRevert(IHedgeAttestor.NotASigner.selector);
+        d.attestor.verifySettlement(settlement, signatures);
+        settlement.settlementPrice = settlementPrice;
+        vm.chainId(otherChain);
+        vm.expectPartialRevert(IHedgeAttestor.NotASigner.selector);
+        d.attestor.verifySettlement(settlement, signatures);
     }
 
     function _signature(uint256 key, bytes32 digest) private pure returns (bytes memory) {

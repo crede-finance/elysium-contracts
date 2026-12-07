@@ -71,6 +71,10 @@ abstract contract FloorInvariants is Test {
                 || (loan.status == IFloorMarket.LoanStatus.Defaulted && !loan.sold);
             if (inCustody) held += r.collateral;
         }
+        address[] memory actors = handler.actors();
+        for (uint256 i = 0; i < actors.length; ++i) {
+            held += market.claimableCollateral(actors[i]);
+        }
         assertEq(collateral.balanceOf(address(market)), held + handler.unsolicitedCollateral(), "I2 collateral");
         assertFalse(handler.collateralMovementMismatch(), "I2 unexpected collateral movement");
     }
@@ -163,7 +167,15 @@ abstract contract FloorInvariants is Test {
         for (uint256 i = 0; i < actors.length; ++i) {
             owed += market.claimable(actors[i]);
         }
-        assertLe(owed, usdc.balanceOf(address(market)), "claimable not backed by market USDC");
+        uint256[] memory ids = handler.ids();
+        for (uint256 i = 0; i < ids.length; ++i) {
+            IFloorMarket.Loan memory loan = market.getLoan(ids[i]);
+            if (loan.status == IFloorMarket.LoanStatus.Active || loan.status == IFloorMarket.LoanStatus.Defaulted) {
+                owed += loan.payoff;
+            }
+            if (loan.status == IFloorMarket.LoanStatus.Defaulted && loan.sold) owed += loan.saleProceeds;
+        }
+        assertLe(owed, usdc.balanceOf(address(market)), "market USDC liabilities are underfunded");
     }
 
     // The settlement counterpart of I3: a settlement must be well formed, unexpired and signed by the current
@@ -226,6 +238,10 @@ abstract contract FloorInvariants is Test {
         assertEq(vault.available(), availableBefore + r.principal);
         assertEq(vault.reserved(), 0);
         assertEq(market.reservedPrincipal(), 0);
+        assertEq(collateral.balanceOf(borrower), borrowerBefore);
+        assertEq(market.claimableCollateral(borrower), r.collateral);
+        vm.prank(borrower);
+        assertEq(market.claimCollateral(), r.collateral);
         assertEq(collateral.balanceOf(borrower), borrowerBefore + r.collateral);
         assertEq(collateral.balanceOf(caller), 0);
         vm.expectRevert(

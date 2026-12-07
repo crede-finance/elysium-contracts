@@ -1,0 +1,23 @@
+rpc_url: http://127.0.0.1:8545
+chain_id: 31337
+market: ""
+deployment_block: 0 # Initial event scan height; the market supplies the creation anchor.
+state_path: floor.bolt
+allow_testnet: false
+
+simulated_settlement_relay: ""
+relay_targets: []
+mark_source: static
+static_price: "100000000000000000000"
+mark_interval: 15s
+mark_move_bps: 100
+
+poll_interval: 1s
+rpc_timeout: 10s
+recovery_tip_floor_wei: 1000000000
+signature_ttl: 30s
+quote_ttl: 15s
+implied_volatility: 0.6
+spread_bps: 0
+quote_csvs: []
+observability_addr: "" # Optional host:port for /healthz and /metrics
