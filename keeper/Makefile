@@ -75,9 +75,10 @@ staticcheck: ## staticcheck via go run, pinned
 vuln: ## govulncheck via go run, pinned
 	go run "golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)" ./...
 
-check: ## CI gate (ci.yml runs this target): gofmt, vet, staticcheck, govulncheck, golangci-lint, race tests
+check: ## CI gate: formatting, vet, lint, vulnerabilities, race tests and Anvil integration
 	$(MAKE) fmt-check vet staticcheck vuln lint
 	$(MAKE) test-race P=./...
+	$(MAKE) integration
 
 tidy: ## go mod tidy
 	go mod tidy
