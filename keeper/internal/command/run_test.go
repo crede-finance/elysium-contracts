@@ -2,8 +2,10 @@ package command
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -103,5 +105,227 @@ func TestHealthzAndMetricsReportRequestFailures(t *testing.T) {
 	health.record(true, 0)
 	if got := request("/healthz").Code; got != http.StatusOK {
 		t.Fatalf("recovered pass yielded readiness %d", got)
+	}
+}
+
+func TestConfigValidate(t *testing.T) {
+	t.Parallel()
+	const (
+		validMarket = "0x1111111111111111111111111111111111111111"
+		validRelay  = "0x2222222222222222222222222222222222222222"
+		zeroAddr    = "0x0000000000000000000000000000000000000000"
+	)
+	base := func() config {
+		return config{
+			RPC:          "http://127.0.0.1:8545",
+			ChainID:      31337,
+			Market:       validMarket,
+			StatePath:    "/tmp/floor.bolt",
+			PollInterval: time.Second,
+			RPCTimeout:   5 * time.Second,
+			SignatureTTL: 30 * time.Second,
+			Relay:        validRelay,
+			MarkInterval: 15 * time.Second,
+			Volatility:   0.6,
+			QuoteTTL:     15 * time.Second,
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		edit    func(*config)
+		wantErr bool
+	}{
+		{"valid anvil 127.0.0.1", func(*config) {}, false},
+		{"valid anvil localhost ws", func(c *config) { c.RPC = "ws://localhost:8545" }, false},
+		{"valid elysium testnet remote https", func(c *config) {
+			c.ChainID = 99801
+			c.RPC = "https://rpc.example.test"
+		}, false},
+		{"non-loopback anvil host", func(c *config) { c.RPC = "http://192.0.2.1:8545" }, true},
+		{"non-loopback anvil hostname", func(c *config) { c.RPC = "http://anvil.example.test:8545" }, true},
+		{"unsupported chain ID", func(c *config) { c.ChainID = 1 }, true},
+		{"bad RPC scheme", func(c *config) { c.RPC = "ftp://127.0.0.1:8545" }, true},
+		{"empty RPC hostname", func(c *config) { c.RPC = "http:///rpc" }, true},
+		{"missing state_path", func(c *config) { c.StatePath = "" }, true},
+		{"missing market", func(c *config) { c.Market = "" }, true},
+		{"zero market", func(c *config) { c.Market = zeroAddr }, true},
+		{"missing relay", func(c *config) { c.Relay = "" }, true},
+		{"zero relay", func(c *config) { c.Relay = zeroAddr }, true},
+		{"zero relay target", func(c *config) { c.RelayTargets = []string{zeroAddr} }, true},
+		{"invalid relay target", func(c *config) { c.RelayTargets = []string{"not-an-address"} }, true},
+		{"non-positive rpc_timeout", func(c *config) { c.RPCTimeout = 0 }, true},
+		{"non-positive poll_interval", func(c *config) { c.PollInterval = 0 }, true},
+		{"sub-second signature_ttl", func(c *config) { c.SignatureTTL = 500 * time.Millisecond }, true},
+		{"sub-second quote_ttl", func(c *config) { c.QuoteTTL = 500 * time.Millisecond }, true},
+		{"sub-second mark_interval", func(c *config) { c.MarkInterval = 500 * time.Millisecond }, true},
+		{"zero volatility", func(c *config) { c.Volatility = 0 }, true},
+		{"negative volatility", func(c *config) { c.Volatility = -0.1 }, true},
+		{"NaN volatility", func(c *config) { c.Volatility = math.NaN() }, true},
+		{"+Inf volatility", func(c *config) { c.Volatility = math.Inf(1) }, true},
+		{"-Inf volatility", func(c *config) { c.Volatility = math.Inf(-1) }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := base()
+			tc.edit(&cfg)
+			err := cfg.validate()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validate() error = %v, wantErr = %t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestReadKeyRejectsUnsafeAndMalformedPaths(t *testing.T) {
+	// Disposable test scalar, never a deployment key.
+	validKey := strings.Repeat("0", 63) + "1\n"
+	writeKey := func(t *testing.T, path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("relative path", func(t *testing.T) {
+		t.Setenv("FLOOR_TEST_KEY_FILE", "relative.key")
+		_, err := readKey("FLOOR_TEST_KEY_FILE")
+		if err == nil || !strings.Contains(err.Error(), "must point to an absolute key file") {
+			t.Fatalf("readKey relative path = %v", err)
+		}
+	})
+
+	t.Run("file inside a working tree", func(t *testing.T) {
+		repo := filepath.Join(t.TempDir(), "repo")
+		if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		keyPath := filepath.Join(repo, "sub", "anvil.key")
+		writeKey(t, keyPath, validKey)
+		t.Setenv("FLOOR_TEST_KEY_FILE", keyPath)
+		_, err := readKey("FLOOR_TEST_KEY_FILE")
+		if err == nil || !strings.Contains(err.Error(), "must be outside the repository") {
+			t.Fatalf("readKey inside working tree = %v", err)
+		}
+	})
+
+	t.Run("symlink resolving into a working tree", func(t *testing.T) {
+		repo := filepath.Join(t.TempDir(), "repo")
+		if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(repo, "anvil.key")
+		writeKey(t, target, validKey)
+		link := filepath.Join(t.TempDir(), "link.key")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("FLOOR_TEST_KEY_FILE", link)
+		_, err := readKey("FLOOR_TEST_KEY_FILE")
+		if err == nil || !strings.Contains(err.Error(), "must be outside the repository") {
+			t.Fatalf("readKey symlink into working tree = %v", err)
+		}
+	})
+
+	t.Run("directory", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "keydir")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("FLOOR_TEST_KEY_FILE", dir)
+		_, err := readKey("FLOOR_TEST_KEY_FILE")
+		if err == nil || !strings.Contains(err.Error(), "must point to a regular key file") {
+			t.Fatalf("readKey directory = %v", err)
+		}
+	})
+
+	t.Run("file over 66 bytes", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "long.key")
+		writeKey(t, path, strings.Repeat("0", 66)+"1")
+		t.Setenv("FLOOR_TEST_KEY_FILE", path)
+		_, err := readKey("FLOOR_TEST_KEY_FILE")
+		if err == nil || !strings.Contains(err.Error(), "could not be loaded") {
+			t.Fatalf("readKey oversized file = %v", err)
+		}
+	})
+
+	t.Run("bad hex", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "badhex.key")
+		writeKey(t, path, strings.Repeat("z", 64)+"\n")
+		t.Setenv("FLOOR_TEST_KEY_FILE", path)
+		_, err := readKey("FLOOR_TEST_KEY_FILE")
+		if err == nil || !strings.Contains(err.Error(), "could not be loaded") {
+			t.Fatalf("readKey bad hex = %v", err)
+		}
+	})
+}
+
+func TestResolvePath(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		dir  string
+		path string
+		want string
+	}{
+		{"relative", "/etc/floor", "state/floor.bolt", "/etc/floor/state/floor.bolt"},
+		{"absolute", "/etc/floor", "/var/lib/floor.bolt", "/var/lib/floor.bolt"},
+		{"empty", "/etc/floor", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := resolvePath(tc.dir, tc.path); got != tc.want {
+				t.Fatalf("resolvePath(%q, %q) = %q, want %q", tc.dir, tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunRejectsTestnetWithoutAllowTestnet(t *testing.T) {
+	t.Parallel()
+	err := run(t.Context(), config{ChainID: 99801, AllowTestnet: false}, "hedgekeeper", slog.New(slog.DiscardHandler))
+	if err == nil || !strings.Contains(err.Error(), "allow_testnet") {
+		t.Fatalf("run() without allow_testnet = %v", err)
+	}
+}
+
+type stubFinalityReader struct {
+	lag, window uint64
+	err         error
+}
+
+func (s stubFinalityReader) FinalityWindow(context.Context) (uint64, uint64, error) {
+	return s.lag, s.window, s.err
+}
+
+func TestReportFinality(t *testing.T) {
+	t.Parallel()
+	readerErr := errors.New("rpc unavailable")
+	for _, tc := range []struct {
+		name    string
+		reader  stubFinalityReader
+		wantErr error
+		anyErr  bool
+	}{
+		{"lag below window passes", stubFinalityReader{lag: 30, window: 120}, nil, false},
+		{"lag equal to window fails", stubFinalityReader{lag: 120, window: 120}, nil, true},
+		{"lag above window fails", stubFinalityReader{lag: 121, window: 120}, nil, true},
+		{"reader error propagates", stubFinalityReader{err: readerErr}, readerErr, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := reportFinality(t.Context(), tc.reader, slog.New(slog.DiscardHandler))
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("reportFinality() = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if (err != nil) != tc.anyErr {
+				t.Fatalf("reportFinality() = %v, wantErr = %t", err, tc.anyErr)
+			}
+		})
 	}
 }

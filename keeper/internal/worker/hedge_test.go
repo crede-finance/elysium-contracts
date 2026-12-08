@@ -578,6 +578,7 @@ type hedgeVenue struct {
 	onQuote, onLookup func()
 	quoteTTL          time.Duration
 	premium           *big.Int
+	quoteErr          error
 	buys              int
 	deadline          time.Time
 	buyErr, lookupErr error
@@ -587,6 +588,9 @@ type hedgeVenue struct {
 func (v *hedgeVenue) Quote(context.Context, venue.PutSpec) (venue.Quote, error) {
 	if v.onQuote != nil {
 		v.onQuote()
+	}
+	if v.quoteErr != nil {
+		return venue.Quote{}, v.quoteErr
 	}
 	ttl, premium := v.quoteTTL, v.premium
 	if ttl == 0 {
@@ -904,5 +908,164 @@ func TestLegacyQuoteIsRepricedBeforeFundingCutoff(t *testing.T) {
 	p.Fill.SettlementRelay = common.Address{2}
 	if err := p.fundable(market.request.Principal, market.request.MaxPremium); err == nil {
 		t.Fatal("fill from the wrong relay matched the migrated quote")
+	}
+}
+
+func TestRejectWithoutExecution(t *testing.T) {
+	t.Parallel()
+	type failureCase struct {
+		name  string
+		setup func(*hedgeMarket, *hedgeVenue)
+	}
+	failures := []failureCase{
+		{
+			name: "unlisted expiry",
+			setup: func(_ *hedgeMarket, trade *hedgeVenue) {
+				trade.quoteErr = venue.ErrExpiryNotListed
+			},
+		},
+		{
+			name: "premium exceeds maxPremium",
+			setup: func(market *hedgeMarket, trade *hedgeVenue) {
+				market.request.Principal = big.NewInt(12)
+				market.request.MaxPremium = big.NewInt(9)
+				trade.premium = big.NewInt(10)
+			},
+		},
+		{
+			name: "premium at principal",
+			setup: func(market *hedgeMarket, trade *hedgeVenue) {
+				// Isolate the principal bound by keeping MaxPremium >= Principal.
+				market.request.Principal = big.NewInt(10)
+				market.request.MaxPremium = big.NewInt(10)
+				trade.premium = big.NewInt(10)
+			},
+		},
+	}
+
+	for _, fc := range failures {
+		t.Run(fc.name, func(t *testing.T) {
+			t.Parallel()
+			t.Run("no prior attempt rejects", func(t *testing.T) {
+				t.Parallel()
+				h, market, trade, event, _ := hedgeFixture(t)
+				fc.setup(market, trade)
+				if err := h.handle(t.Context(), market.finalized, event); err != nil {
+					t.Fatal(err)
+				}
+				if market.rejections != 1 || trade.buys != 0 {
+					t.Fatalf("rejections = %d, buys = %d; want 1, 0", market.rejections, trade.buys)
+				}
+				p := lookupIntent(t, h, event)
+				if p.Status != purchaseUnfilled || !p.UnfilledVerified {
+					t.Fatalf("rejected intent = %+v, want verified unfilled", p)
+				}
+			})
+
+			t.Run("legacy unbound prior attempt suppresses rejection", func(t *testing.T) {
+				t.Parallel()
+				h, market, trade, event, now := hedgeFixture(t)
+				id, err := venue.NewPurchaseID(h.ChainID, h.Market, event.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				prior := Purchase{
+					ID: id, Origin: event, Venue: h.VenueTag, Account: h.Account,
+					Spec: venue.PutSpec{
+						Underlying: h.Underlying, Strike: market.request.Strike,
+						Expiry: chain.UnixTime(market.request.Expiry), Quantity: market.request.Collateral,
+					},
+					Attempts: []Attempt{{
+						Opened:   *now,
+						Deadline: chain.UnixTime(market.cutoff()),
+						Quote:    venue.Quote{Premium: big.NewInt(9), ValidUntil: chain.UnixTime(market.cutoff())},
+					}},
+				}
+				if err := h.Store.Update(t.Context(), func(tx store.Tx) error {
+					return tx.Put(h.bucket(), id.Key(), prior)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				trade.lookupErr = venue.ErrPurchaseNotFound
+				fc.setup(market, trade)
+				*now = now.Add(time.Second)
+				if err := h.handle(t.Context(), market.finalized, event); err != nil {
+					t.Fatal(err)
+				}
+				if market.rejections != 0 || trade.buys != 0 {
+					t.Fatalf("rejections = %d, buys = %d; want 0, 0", market.rejections, trade.buys)
+				}
+				if got := lookupIntent(t, h, event); got.Status != "" {
+					t.Fatalf("prior attempt was unexpectedly closed: %+v", got)
+				}
+			})
+
+			t.Run("earlier live attempt suppresses rejection", func(t *testing.T) {
+				t.Parallel()
+				h, market, trade, event, now := hedgeFixture(t)
+				id, err := venue.NewPurchaseID(h.ChainID, h.Market, event.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				prior := Purchase{
+					ID: id, Origin: event, Venue: h.VenueTag, Account: h.Account,
+					Spec: venue.PutSpec{
+						Underlying: h.Underlying, Strike: market.request.Strike,
+						Expiry: chain.UnixTime(market.request.Expiry), Quantity: market.request.Collateral,
+					},
+					Attempts: []Attempt{
+						{
+							Opened:   *now,
+							Deadline: now.Add(10 * time.Second),
+							Quote:    venue.Quote{Premium: big.NewInt(9), ValidUntil: now.Add(10 * time.Second), SettlementRelay: common.Address{1}},
+						},
+						{
+							Opened:   *now,
+							Deadline: now.Add(time.Second),
+							Quote:    venue.Quote{Premium: big.NewInt(9), ValidUntil: now.Add(time.Second), SettlementRelay: common.Address{1}},
+						},
+					},
+				}
+				if err := h.Store.Update(t.Context(), func(tx store.Tx) error {
+					return tx.Put(h.bucket(), id.Key(), prior)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				trade.lookupErr = venue.ErrPurchaseNotFound
+				fc.setup(market, trade)
+				// Last attempt's deadline has passed, but the earlier attempt may still execute.
+				*now = now.Add(2 * time.Second)
+				if err := h.handle(t.Context(), market.finalized, event); err != nil {
+					t.Fatal(err)
+				}
+				if market.rejections != 0 || trade.buys != 0 {
+					t.Fatalf("rejections = %d, buys = %d; want 0, 0", market.rejections, trade.buys)
+				}
+				if got := lookupIntent(t, h, event); got.Status != "" {
+					t.Fatalf("earlier live attempt was closed: %+v", got)
+				}
+			})
+
+			t.Run("at cutoff does not reject", func(t *testing.T) {
+				t.Parallel()
+				h, market, trade, event, now := hedgeFixture(t)
+				fc.setup(market, trade)
+				// Advance inside onQuote so handle passes the entry guard and hits rejectWithoutExecution's cutoff check.
+				trade.onQuote = func() { *now = chain.UnixTime(market.cutoff()) }
+				if err := h.handle(t.Context(), market.finalized, event); err != nil {
+					t.Fatal(err)
+				}
+				if market.rejections != 0 || trade.buys != 0 {
+					t.Fatalf("rejections = %d, buys = %d; want 0, 0", market.rejections, trade.buys)
+				}
+				id, err := venue.NewPurchaseID(h.ChainID, h.Market, event.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, found, err := store.Read[Purchase](t.Context(), h.Store, h.bucket(), id.Key()); err != nil || found {
+					t.Fatalf("at-cutoff quote persisted intent: found=%t got=%+v err=%v", found, got, err)
+				}
+			})
+		})
 	}
 }

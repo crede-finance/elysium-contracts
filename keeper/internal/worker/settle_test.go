@@ -123,6 +123,8 @@ type settlementMarket struct {
 	funded      *bindings.FloorMarketLoanFunded
 	loan        bindings.IFloorMarketLoan
 	submissions int
+	auctions    int
+	resolves    int
 }
 
 func (m *settlementMarket) Funded(context.Context, chain.RequestEvent, *types.Header, uint64) (*bindings.FloorMarketLoanFunded, error) {
@@ -135,6 +137,16 @@ func (m *settlementMarket) Loan(context.Context, *types.Header, *big.Int) (bindi
 
 func (m *settlementMarket) Settle(context.Context, *types.Header, bindings.IHedgeAttestorSettlement, *big.Int) error {
 	m.submissions++
+	return nil
+}
+
+func (m *settlementMarket) StartAuction(context.Context, *big.Int) error {
+	m.auctions++
+	return nil
+}
+
+func (m *settlementMarket) Resolve(context.Context, *big.Int) error {
+	m.resolves++
 	return nil
 }
 
@@ -199,4 +211,140 @@ func TestFinalizedSettledDefaultRecordsObservationBeforeSale(t *testing.T) {
 	if err != nil || len(work) != 1 || source.settlements != 1 || market.submissions != 0 {
 		t.Fatalf("settled default: queue=%+v observations=%d submissions=%d err=%v", work, source.settlements, market.submissions, err)
 	}
+}
+
+func TestSettleAuctionsResolutionAndLateSettlement(t *testing.T) {
+	t.Parallel()
+	const (
+		grace    uint64 = 3600
+		deadline uint64 = 7200
+	)
+	retryable := errors.New("settlement history unavailable")
+
+	newFixture := func(t *testing.T, loan bindings.IFloorMarketLoan, headOffset uint64, settleErr error) (Settle, *settlementMarket, *hedgeMarket, chain.RequestEvent) {
+		t.Helper()
+		h, m, _, event, now := hedgeFixture(t)
+		m.request.Status = chain.RequestFunded
+		m.request.Terms.GracePeriod = grace
+		m.request.Terms.SettlementDeadline = deadline
+		m.head.Time = m.request.Expiry + headOffset
+		m.finalized.Time = m.request.Expiry + headOffset
+		*now = chain.UnixTime(m.head.Time)
+		purchase, err := venue.NewPurchaseID(h.ChainID, h.Market, event.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		funded := &bindings.FloorMarketLoanFunded{
+			VenueRef:    purchase,
+			ExecutionId: sha256.Sum256([]byte("matched execution")),
+		}
+		copy(funded.Venue[:], venue.SimulatedVenueTag)
+		source := &settlementVenue{
+			testVenue: testVenue{
+				fill:       venue.Fill{Venue: venue.SimulatedVenueTag, Ref: purchase.SimulatedSettlementRef(), ExecutionID: "matched execution"},
+				settlement: venue.Settlement{Price: big.NewInt(75), SettledAt: chain.UnixTime(m.request.Expiry)},
+			},
+			settlementErr: settleErr,
+		}
+		market := &settlementMarket{
+			readOnlySettlementMarket: readOnlySettlementMarket{m},
+			funded:                   funded,
+			loan:                     loan,
+		}
+		s := Settle{
+			Requests:     h.Requests,
+			Chain:        market,
+			Venue:        source,
+			VenueTag:     venue.SimulatedVenueTag,
+			Market:       h.Market,
+			ChainID:      h.ChainID,
+			PriceScale:   big.NewInt(1),
+			CallTimeout:  h.CallTimeout,
+			SignatureTTL: h.SignatureTTL,
+			Now:          h.Now,
+			Logger:       h.Logger,
+		}
+		return s, market, m, event
+	}
+
+	t.Run("settled active loan at exact grace boundary does not start auction", func(t *testing.T) {
+		t.Parallel()
+		s, market, m, event := newFixture(t, bindings.IFloorMarketLoan{Status: chain.LoanActive, HedgeSettled: true}, grace, nil)
+		if err := s.handle(t.Context(), m.finalized, event); err != nil {
+			t.Fatal(err)
+		}
+		if market.auctions != 0 {
+			t.Fatalf("auctions = %d, want 0 at exact grace boundary", market.auctions)
+		}
+	})
+
+	t.Run("settled active loan after grace starts auction", func(t *testing.T) {
+		t.Parallel()
+		s, market, m, event := newFixture(t, bindings.IFloorMarketLoan{Status: chain.LoanActive, HedgeSettled: true}, grace+1, nil)
+		if err := s.handle(t.Context(), m.finalized, event); err != nil {
+			t.Fatal(err)
+		}
+		if market.auctions != 1 || market.resolves != 0 {
+			t.Fatalf("auctions = %d, resolves = %d; want 1, 0", market.auctions, market.resolves)
+		}
+	})
+
+	t.Run("unsettled active loan past grace before deadline does not start auction", func(t *testing.T) {
+		t.Parallel()
+		// Past gracePeriod and at exact settlementDeadline so only the deadline guard blocks the auction.
+		s, market, m, event := newFixture(t, bindings.IFloorMarketLoan{Status: chain.LoanActive, HedgeSettled: false}, deadline, retryable)
+		err := s.handle(t.Context(), m.finalized, event)
+		if !errors.Is(err, retryable) {
+			t.Fatalf("err = %v, want %v", err, retryable)
+		}
+		if market.auctions != 0 {
+			t.Fatalf("auctions = %d, want 0 before settlementDeadline", market.auctions)
+		}
+	})
+
+	t.Run("unsettled active loan past deadline starts auction despite settlement failure", func(t *testing.T) {
+		t.Parallel()
+		s, market, m, event := newFixture(t, bindings.IFloorMarketLoan{Status: chain.LoanActive, HedgeSettled: false}, deadline+1, retryable)
+		err := s.handle(t.Context(), m.finalized, event)
+		if !errors.Is(err, retryable) {
+			t.Fatalf("err = %v, want joined %v", err, retryable)
+		}
+		if market.auctions != 1 {
+			t.Fatalf("auctions = %d, want 1 past settlementDeadline", market.auctions)
+		}
+	})
+
+	t.Run("defaulted sold loan resolves when settled", func(t *testing.T) {
+		t.Parallel()
+		s, market, m, event := newFixture(t, bindings.IFloorMarketLoan{Status: chain.LoanDefaulted, Sold: true, HedgeSettled: true}, grace+10, nil)
+		if err := s.handle(t.Context(), m.finalized, event); err != nil {
+			t.Fatal(err)
+		}
+		if market.resolves != 1 || market.auctions != 0 {
+			t.Fatalf("resolves = %d, auctions = %d; want 1, 0", market.resolves, market.auctions)
+		}
+	})
+
+	t.Run("defaulted sold loan resolves while unsettled", func(t *testing.T) {
+		t.Parallel()
+		s, market, m, event := newFixture(t, bindings.IFloorMarketLoan{Status: chain.LoanDefaulted, Sold: true, HedgeSettled: false}, deadline+10, retryable)
+		err := s.handle(t.Context(), m.finalized, event)
+		if !errors.Is(err, retryable) {
+			t.Fatalf("err = %v, want joined %v", err, retryable)
+		}
+		if market.resolves != 1 || market.auctions != 0 {
+			t.Fatalf("resolves = %d, auctions = %d; want 1, 0", market.resolves, market.auctions)
+		}
+	})
+
+	t.Run("resolved loan without settlement still submits late settle", func(t *testing.T) {
+		t.Parallel()
+		s, market, m, event := newFixture(t, bindings.IFloorMarketLoan{Status: chain.LoanResolved, HedgeSettled: false}, deadline+100, nil)
+		if err := s.handle(t.Context(), m.finalized, event); err != nil {
+			t.Fatal(err)
+		}
+		if market.submissions != 1 || market.auctions != 0 || market.resolves != 0 {
+			t.Fatalf("submissions = %d, auctions = %d, resolves = %d; want 1, 0, 0", market.submissions, market.auctions, market.resolves)
+		}
+	})
 }

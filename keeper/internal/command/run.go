@@ -154,7 +154,11 @@ func checkFinality(ctx context.Context, cfg config, logger *slog.Logger) error {
 	return reportFinality(ctx, client, logger)
 }
 
-func reportFinality(ctx context.Context, client *chain.Client, logger *slog.Logger) error {
+type finalityReader interface {
+	FinalityWindow(context.Context) (uint64, uint64, error)
+}
+
+func reportFinality(ctx context.Context, client finalityReader, logger *slog.Logger) error {
 	lag, window, err := client.FinalityWindow(ctx)
 	if err != nil {
 		return fmt.Errorf("measure deployment finality: %w", err)
