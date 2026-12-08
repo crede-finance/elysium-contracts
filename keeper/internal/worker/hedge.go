@@ -84,6 +84,30 @@ func (h Hedge) Run(ctx context.Context) error {
 
 func (r Requests) purchaseBucket() string { return "hedge-purchases/" + r.Scope }
 
+func (p Purchase) awaitingReconciliation() bool {
+	return p.Fill == nil && (p.Status != purchaseUnfilled || !p.UnfilledVerified)
+}
+
+// OpenIntentRelays returns relays pinned by unreconciled simulated purchase intents.
+func (r Requests) OpenIntentRelays(ctx context.Context) ([]common.Address, error) {
+	purchases, err := store.Each[Purchase](ctx, r.Store, r.purchaseBucket())
+	if err != nil {
+		return nil, fmt.Errorf("read simulated purchase intents: %w", err)
+	}
+	var relays []common.Address
+	for _, p := range purchases {
+		if p.Venue != venue.SimulatedVenueTag || !p.awaitingReconciliation() {
+			continue
+		}
+		for _, attempt := range p.Attempts {
+			if attempt.Quote.SettlementRelay != (common.Address{}) {
+				relays = append(relays, attempt.Quote.SettlementRelay)
+			}
+		}
+	}
+	return relays, nil
+}
+
 func (h Hedge) bucket() string { return h.purchaseBucket() }
 
 func (h Hedge) handle(ctx context.Context, finalized *types.Header, event chain.RequestEvent) error {
@@ -124,7 +148,7 @@ func (h Hedge) handle(ctx context.Context, finalized *types.Header, event chain.
 
 	var absentAt time.Time
 	var lookupErr error
-	if found && p.Fill == nil && (p.Status != purchaseUnfilled || !p.UnfilledVerified) {
+	if found && p.awaitingReconciliation() {
 		p, absentAt, lookupErr = h.lookup(ctx, p)
 	}
 	var classificationErr error

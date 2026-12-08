@@ -99,7 +99,12 @@ func (r Relay) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list pinned relay views: %w", err)
 	}
+	intentRelays, err := (Requests{Store: r.Simulated.Store, Scope: r.Simulated.Scope}).OpenIntentRelays(ctx)
+	if err != nil {
+		return fmt.Errorf("list open intent relay views: %w", err)
+	}
 	addresses := append(slices.Clone(r.Targets), pinned...)
+	addresses = append(addresses, intentRelays...)
 	slices.SortFunc(addresses, common.Address.Cmp)
 	var result error
 	type candidate struct {
