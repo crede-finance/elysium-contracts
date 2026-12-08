@@ -1,4 +1,4 @@
-module github.com/crede-finance/elysium-contracts/keeper
+module github.com/crede-finance/floor/keeper
 
 go 1.26.0
 

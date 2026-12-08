@@ -7,8 +7,8 @@ import (
 	"math/big"
 	"time"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/store"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/venue"
+	"github.com/crede-finance/floor/keeper/internal/store"
+	"github.com/crede-finance/floor/keeper/internal/venue"
 )
 
 func (h Hedge) recoverTreasury(ctx context.Context, p Purchase, at time.Time) error {

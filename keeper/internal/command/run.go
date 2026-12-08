@@ -18,11 +18,11 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/event"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/buildinfo"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/chain"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/store"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/venue"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/worker"
+	"github.com/crede-finance/floor/keeper/internal/buildinfo"
+	"github.com/crede-finance/floor/keeper/internal/chain"
+	"github.com/crede-finance/floor/keeper/internal/store"
+	"github.com/crede-finance/floor/keeper/internal/venue"
+	"github.com/crede-finance/floor/keeper/internal/worker"
 )
 
 // Main runs a keeper role until shutdown and returns its process exit code.

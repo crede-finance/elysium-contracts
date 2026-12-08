@@ -12,7 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/store"
+	"github.com/crede-finance/floor/keeper/internal/store"
 )
 
 const deploymentBucket = "deployment-anchors"

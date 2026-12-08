@@ -13,9 +13,9 @@ import (
 	bolt "go.etcd.io/bbolt"
 	bolterrors "go.etcd.io/bbolt/errors"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/bindings"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/chain"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/store"
+	"github.com/crede-finance/floor/keeper/internal/bindings"
+	"github.com/crede-finance/floor/keeper/internal/chain"
+	"github.com/crede-finance/floor/keeper/internal/store"
 )
 
 // Settlement work follows the finalized loan even when a different fill funded it.

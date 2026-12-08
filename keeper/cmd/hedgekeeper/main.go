@@ -4,7 +4,7 @@ package main
 import (
 	"os"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/command"
+	"github.com/crede-finance/floor/keeper/internal/command"
 )
 
 func main() {

@@ -17,7 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/store"
+	"github.com/crede-finance/floor/keeper/internal/store"
 )
 
 func TestPrepareTransactionLeavesStoreUnlockedAndJournalsOneNonce(t *testing.T) {

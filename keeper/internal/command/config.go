@@ -19,7 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"go.yaml.in/yaml/v3"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/chain"
+	"github.com/crede-finance/floor/keeper/internal/chain"
 )
 
 type config struct {

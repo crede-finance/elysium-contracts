@@ -9,7 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/store"
+	"github.com/crede-finance/floor/keeper/internal/store"
 )
 
 // ErrRequestHistory prevents all keeper actions until the stored scan can be verified.

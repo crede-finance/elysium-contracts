@@ -18,8 +18,8 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/bindings"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/store"
+	"github.com/crede-finance/floor/keeper/internal/bindings"
+	"github.com/crede-finance/floor/keeper/internal/store"
 )
 
 // Status codes mirror the Solidity request and loan enums.

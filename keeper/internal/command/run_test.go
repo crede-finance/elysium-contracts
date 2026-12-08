@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/chain"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/venue"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/worker"
+	"github.com/crede-finance/floor/keeper/internal/chain"
+	"github.com/crede-finance/floor/keeper/internal/venue"
+	"github.com/crede-finance/floor/keeper/internal/worker"
 )
 
 func TestOnlyHedgekeeperRequiresQuoteCSV(t *testing.T) {

@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/store"
+	"github.com/crede-finance/floor/keeper/internal/store"
 
 	"math/big"
 	"testing"
@@ -17,10 +17,10 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/bindings"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/chain"
+	"github.com/crede-finance/floor/keeper/internal/bindings"
+	"github.com/crede-finance/floor/keeper/internal/chain"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/venue"
+	"github.com/crede-finance/floor/keeper/internal/venue"
 )
 
 // A late, partial, or mismatched execution is a position, but cannot be attested for funding.

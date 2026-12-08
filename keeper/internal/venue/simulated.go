@@ -11,8 +11,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/pricing"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/store"
+	"github.com/crede-finance/floor/keeper/internal/pricing"
+	"github.com/crede-finance/floor/keeper/internal/store"
 )
 
 // Observation identifies a finalized relay event and its inclusion time.

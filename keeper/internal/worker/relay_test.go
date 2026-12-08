@@ -11,9 +11,9 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/bindings"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/store"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/venue"
+	"github.com/crede-finance/floor/keeper/internal/bindings"
+	"github.com/crede-finance/floor/keeper/internal/store"
+	"github.com/crede-finance/floor/keeper/internal/venue"
 )
 
 func TestStaticRelayPublishesHeartbeatOnIdleHead(t *testing.T) {

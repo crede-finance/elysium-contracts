@@ -13,9 +13,9 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
-	"github.com/crede-finance/elysium-contracts/keeper/internal/bindings"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/chain"
-	"github.com/crede-finance/elysium-contracts/keeper/internal/venue"
+	"github.com/crede-finance/floor/keeper/internal/bindings"
+	"github.com/crede-finance/floor/keeper/internal/chain"
+	"github.com/crede-finance/floor/keeper/internal/venue"
 )
 
 // MarkSource returns a timestamped price observation for the collateral.
