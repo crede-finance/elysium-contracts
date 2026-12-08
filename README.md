@@ -22,3 +22,7 @@ make -C keeper integration
 ```
 
 See the [keeper guide](keeper/README.md) for configuration and instructions for running the services against a local deployment.
+
+## License
+
+[Business Source License 1.1](LICENSE).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BUSL-1.1
 pragma solidity 0.8.39;
 
 /// Testnet-only probe that exercises PUSH0, MCOPY, TSTORE and TLOAD on the target chain.
