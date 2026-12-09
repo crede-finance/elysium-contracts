@@ -41,6 +41,7 @@ func TestOnlyHedgekeeperRequiresQuoteCSV(t *testing.T) {
 
 func TestRPCSecretsAreRedactedFromLogAttributes(t *testing.T) {
 	t.Parallel()
+	// #nosec G101 -- Synthetic URL used to verify RPC credential redaction.
 	endpoint := "wss://user:password@rpc.example.test/private-path?token=private-token"
 	var output bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{ReplaceAttr: redactRPC(endpoint)}))

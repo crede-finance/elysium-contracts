@@ -52,7 +52,7 @@ func loadConfig(path string) (config, error) {
 		SignatureTTL: 30 * time.Second, MarkInterval: 15 * time.Second, MoveBPS: 100, QuoteTTL: 15 * time.Second,
 		Volatility: 0.6, MarkSource: "static", RecoveryTipFloorWei: chain.DefaultRecoveryTipFloorWei,
 	}
-	// #nosec G304 -- The operator supplies the local configuration path through FLOOR_KEEPER_CONFIG.
+	// #nosec G304,G703 -- The operator supplies the local configuration path through FLOOR_KEEPER_CONFIG.
 	file, err := os.Open(path)
 	if err != nil {
 		return c, fmt.Errorf("open FLOOR_KEEPER_CONFIG: %w", err)
@@ -210,6 +210,7 @@ func readKey(env string) (*ecdsa.PrivateKey, error) {
 		return nil, fmt.Errorf("%s key file is unavailable", env)
 	}
 	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		// #nosec G703 -- Walk ancestors of the operator-supplied key path to reject repository files.
 		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
 			return nil, fmt.Errorf("%s key file must be outside the repository", env)
 		}
@@ -217,11 +218,12 @@ func readKey(env string) (*ecdsa.PrivateKey, error) {
 			break
 		}
 	}
+	// #nosec G703 -- The operator-supplied key path has been resolved and verified outside the repository.
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s must point to a regular key file", env)
 	}
-	// #nosec G304 -- The operator supplies a key path outside the repository.
+	// #nosec G304,G703 -- The operator supplies a key path outside the repository.
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("%s key file could not be opened", env)

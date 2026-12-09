@@ -38,8 +38,8 @@ func TestPrepareTransactionLeavesStoreUnlockedAndJournalsOneNonce(t *testing.T) 
 		t.Fatal(err)
 	}
 	result := make(chan error, 2)
-	for i := range 2 {
-		go func() { result <- client.send(ctx, key, common.Address{1}, []byte{byte(i)}) }()
+	for i := range byte(2) {
+		go func() { result <- client.send(ctx, key, common.Address{1}, []byte{i}) }()
 	}
 	for range 2 {
 		select {

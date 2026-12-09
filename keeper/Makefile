@@ -1,8 +1,8 @@
 .DEFAULT_GOAL := help
 
-GOLANGCI_LINT_VERSION ?= v2.5.0
-STATICCHECK_VERSION   ?= 2026.1
-GOVULNCHECK_VERSION   ?= v1.1.4
+GOLANGCI_LINT_VERSION ?= v2.16.0
+STATICCHECK_VERSION   ?= v0.8.2
+GOVULNCHECK_VERSION   ?= v1.10.0
 
 # Binaries land in bin/ (gitignored)
 CMDS := hedgekeeper relayer settlekeeper
@@ -17,7 +17,7 @@ R ?=
 help: ## List targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-setup: ## Download Go modules (go.mod toolchain line fetches go1.26.11 automatically)
+setup: ## Download Go modules (go.mod toolchain line fetches go1.27.5 automatically)
 	go mod download
 
 build: ## Build all binaries into bin/
