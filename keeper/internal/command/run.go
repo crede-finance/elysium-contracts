@@ -97,7 +97,7 @@ func run(ctx context.Context, cfg config, role string, logger *slog.Logger) erro
 	if err := client.MigrateState(ctx); err != nil {
 		return fmt.Errorf("migrate keeper state: %w", err)
 	}
-	health, stopObservability, err := startObservability(ctx, cfg, logger)
+	health, stopObservability, err := startObservability(ctx, cfg, role, client.Market, logger)
 	if err != nil {
 		return err
 	}
@@ -247,14 +247,34 @@ func loop(ctx context.Context, interval time.Duration, role string, c *chain.Cli
 		}
 		return false
 	}
+	var lastFinalitySample time.Time
+	sampleFinality := func() {
+		if role != "hedgekeeper" || health == nil || ctx.Err() != nil {
+			return
+		}
+		if !lastFinalitySample.IsZero() && time.Since(lastFinalitySample) < 30*time.Second {
+			return
+		}
+		// Stamp before the call so a failing RPC is also throttled to once every 30s.
+		lastFinalitySample = time.Now()
+		lag, window, err := c.FinalityWindow(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.Warn("sample finality window failed", "error", err)
+			}
+			return
+		}
+		health.recordFinality(lag, window)
+	}
 	for ctx.Err() == nil {
+		passStart := time.Now()
 		deploymentErr := c.VerifyDeployment(ctx)
 		var resumeErr error
 		if deploymentErr == nil {
 			resumeErr = c.ResumeTransactions(ctx, role == "hedgekeeper")
 		}
 		if deploymentErr != nil || errors.Is(resumeErr, chain.ErrRequestHistory) {
-			health.record(report(errors.Join(deploymentErr, resumeErr)), 0)
+			health.record(report(errors.Join(deploymentErr, resumeErr)), 0, time.Since(passStart))
 			select {
 			case <-ctx.Done():
 			case <-ticker.C:
@@ -272,7 +292,8 @@ func loop(ctx context.Context, interval time.Duration, role string, c *chain.Cli
 		if errors.As(workErr, &failures) {
 			failedWork = failures.Count
 		}
-		health.record(resumed && worked, failedWork)
+		health.record(resumed && worked, failedWork, time.Since(passStart))
+		sampleFinality()
 		select {
 		case <-ctx.Done():
 		case <-ticker.C:

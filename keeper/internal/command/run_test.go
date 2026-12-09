@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/crede-finance/floor/keeper/internal/chain"
 	"github.com/crede-finance/floor/keeper/internal/venue"
 	"github.com/crede-finance/floor/keeper/internal/worker"
@@ -81,30 +83,100 @@ func TestKeyFileMustHaveOwnerOnlyPermissions(t *testing.T) {
 
 func TestHealthzAndMetricsReportRequestFailures(t *testing.T) {
 	t.Parallel()
-	health := &keeperHealth{maxSilence: time.Minute}
+	now := time.Unix(1_700_000_000, 0).UTC()
+	market := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	health := &keeperHealth{
+		startedAt:  now.UnixNano(),
+		maxSilence: 2 * time.Minute,
+		role:       "hedgekeeper",
+		chainID:    31337,
+		market:     market.Hex(),
+		now:        func() time.Time { return now },
+	}
 	handler := health.handler()
 	request := func(path string) *httptest.ResponseRecorder {
 		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		handler.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
 		return response
 	}
-	health.record(true, 0)
+
+	// Before the first pass: /livez counts from process start, /healthz is unready, and pass/finality gauges are omitted.
+	if got := request("/livez").Code; got != http.StatusOK {
+		t.Fatalf("startup liveness = %d, want 200", got)
+	}
+	if got := request("/healthz").Code; got != http.StatusServiceUnavailable {
+		t.Fatalf("startup readiness = %d, want 503", got)
+	}
+	initialMetrics := request("/metrics").Body.String()
+	wantInfo := `floor_keeper_info{role="hedgekeeper",chain_id="31337",market="` + market.Hex() + `"} 1`
+	if !strings.Contains(initialMetrics, wantInfo) {
+		t.Fatalf("initial metrics missing %q:\n%s", wantInfo, initialMetrics)
+	}
+	for _, absent := range []string{
+		"floor_keeper_last_pass_duration_seconds",
+		"floor_keeper_finality_lag_seconds",
+		"floor_keeper_funding_window_seconds",
+		"floor_keeper_finality_sample_timestamp_seconds",
+	} {
+		if strings.Contains(initialMetrics, absent) {
+			t.Fatalf("initial metrics unexpectedly included %q:\n%s", absent, initialMetrics)
+		}
+	}
+
+	health.record(true, 0, 125*time.Millisecond)
 	if got := request("/healthz").Code; got != http.StatusOK {
 		t.Fatalf("successful pass yielded readiness %d", got)
 	}
-	health.record(false, 2)
+	now = now.Add(time.Second)
+	health.record(false, 2, 250*time.Millisecond)
+	if got := request("/livez").Code; got != http.StatusOK {
+		t.Fatalf("failed pass yielded liveness %d, want 200", got)
+	}
 	if got := request("/healthz").Code; got != http.StatusServiceUnavailable {
 		t.Fatalf("two failing settlements yielded readiness %d", got)
 	}
 	metrics := request("/metrics").Body.String()
-	for _, want := range []string{"floor_keeper_work_failures_total 2", "floor_keeper_work_failures_last_pass 2", "floor_keeper_failed_passes_total 1"} {
+	for _, want := range []string{
+		"floor_keeper_work_failures_total 2",
+		"floor_keeper_work_failures_last_pass 2",
+		"floor_keeper_failed_passes_total 1",
+		"floor_keeper_last_pass_duration_seconds 0.250000",
+	} {
 		if !strings.Contains(metrics, want) {
-			t.Fatalf("metrics missing %q", want)
+			t.Fatalf("metrics missing %q:\n%s", want, metrics)
 		}
 	}
-	health.record(true, 0)
+
+	health.recordFinality(12, 120)
+	metrics = request("/metrics").Body.String()
+	for _, want := range []string{
+		"floor_keeper_finality_lag_seconds 12",
+		"floor_keeper_funding_window_seconds 120",
+		"floor_keeper_finality_sample_timestamp_seconds 1700000001",
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("metrics missing finality gauge %q:\n%s", want, metrics)
+		}
+	}
+
+	health.record(true, 0, 50*time.Millisecond)
 	if got := request("/healthz").Code; got != http.StatusOK {
 		t.Fatalf("recovered pass yielded readiness %d", got)
+	}
+
+	// Advancing past maxSilence drops readiness while keeping liveness up until livenessSilence.
+	now = now.Add(3 * time.Minute)
+	if got := request("/healthz").Code; got != http.StatusServiceUnavailable {
+		t.Fatalf("stale readiness = %d, want 503", got)
+	}
+	if got := request("/livez").Code; got != http.StatusOK {
+		t.Fatalf("liveness within 10m window = %d, want 200", got)
+	}
+
+	// Advancing past livenessSilence with no completed pass drops /livez.
+	now = now.Add(8 * time.Minute)
+	if got := request("/livez").Code; got != http.StatusServiceUnavailable {
+		t.Fatalf("stale liveness = %d, want 503", got)
 	}
 }
 
