@@ -50,12 +50,17 @@ func TestSettlementRequiresFundingExecutionAndSeparateHistoryBudget(t *testing.T
 	t.Parallel()
 	for _, tc := range []struct {
 		name           string
+		price          int64
+		wantPayoff     int64
 		wrongExecution bool
 		wrongReference bool
 	}{
-		{"matching execution", false, false},
-		{"different execution with the same purchase reference", true, false},
-		{"matching execution with another purchase's reference", false, true},
+		// Collateral=10, Strike=90, Scale=4: floor(10*(90-75)/4) = floor(150/4) = 37 (rounds down from 37.5).
+		{"matching execution in the money", 75, 37, false, false},
+		{"matching execution at the money", 90, 0, false, false},
+		{"matching execution out of the money", 105, 0, false, false},
+		{"different execution with the same purchase reference", 75, 0, true, false},
+		{"matching execution with another purchase's reference", 75, 0, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -81,11 +86,11 @@ func TestSettlementRequiresFundingExecutionAndSeparateHistoryBudget(t *testing.T
 			source := &settlementVenue{
 				testVenue: testVenue{
 					fill:       venue.Fill{Venue: venue.SimulatedVenueTag, Ref: ref, ExecutionID: "matched execution"},
-					settlement: venue.Settlement{Price: big.NewInt(75), SettledAt: chain.UnixTime(m.request.Expiry)},
+					settlement: venue.Settlement{Price: big.NewInt(tc.price), SettledAt: chain.UnixTime(m.request.Expiry)},
 				},
 			}
 			market := &settlementMarket{readOnlySettlementMarket: readOnlySettlementMarket{m}, funded: funded}
-			s := Settle{Chain: market, Market: h.Market, ChainID: h.ChainID, Venue: source, VenueTag: venue.SimulatedVenueTag, PriceScale: big.NewInt(1),
+			s := Settle{Chain: market, Market: h.Market, ChainID: h.ChainID, Venue: source, VenueTag: venue.SimulatedVenueTag, PriceScale: big.NewInt(4),
 				CallTimeout: time.Second, SignatureTTL: h.SignatureTTL, Now: h.Now}
 			err = s.settle(t.Context(), m.finalized, event, m.request)
 			if tc.wrongExecution || tc.wrongReference {
@@ -93,9 +98,25 @@ func TestSettlementRequiresFundingExecutionAndSeparateHistoryBudget(t *testing.T
 					t.Fatalf("settlement used a different execution: observations=%d submissions=%d err=%v",
 						source.settlements, market.submissions, err)
 				}
-			} else if err != nil || market.submissions != 1 || source.budget < 15*time.Second {
+				return
+			}
+			if err != nil || market.submissions != 1 || source.budget < 15*time.Second {
 				t.Fatalf("matching execution did not get a separate scan budget: %v, submissions=%d, err=%v",
 					source.budget, market.submissions, err)
+			}
+			got := market.lastSettlement
+			wantValidUntil := m.head.Time + nonnegativeSeconds(int64(h.SignatureTTL/time.Second))
+			if got.Market != h.Market || got.LoanId == nil || got.LoanId.Cmp(event.ID) != 0 {
+				t.Fatalf("settlement market/loan = (%s, %v), want (%s, %v)", got.Market, got.LoanId, h.Market, event.ID)
+			}
+			if got.SettlementPrice == nil || got.SettlementPrice.Int64() != tc.price || got.SettledAt != m.request.Expiry {
+				t.Fatalf("settlement price/time = (%v, %d), want (%d, %d)", got.SettlementPrice, got.SettledAt, tc.price, m.request.Expiry)
+			}
+			if got.ValidUntil != wantValidUntil {
+				t.Fatalf("settlement validUntil = %d, want %d", got.ValidUntil, wantValidUntil)
+			}
+			if market.lastPayoff == nil || market.lastPayoff.Int64() != tc.wantPayoff {
+				t.Fatalf("settlement payoff = %v, want %d", market.lastPayoff, tc.wantPayoff)
 			}
 		})
 	}
@@ -120,11 +141,13 @@ func (v *settlementVenue) Settlement(ctx context.Context, ref string) (venue.Set
 
 type settlementMarket struct {
 	readOnlySettlementMarket
-	funded      *bindings.FloorMarketLoanFunded
-	loan        bindings.IFloorMarketLoan
-	submissions int
-	auctions    int
-	resolves    int
+	funded         *bindings.FloorMarketLoanFunded
+	loan           bindings.IFloorMarketLoan
+	submissions    int
+	auctions       int
+	resolves       int
+	lastSettlement bindings.IHedgeAttestorSettlement
+	lastPayoff     *big.Int
 }
 
 func (m *settlementMarket) Funded(context.Context, chain.RequestEvent, *types.Header, uint64) (*bindings.FloorMarketLoanFunded, error) {
@@ -135,8 +158,12 @@ func (m *settlementMarket) Loan(context.Context, *types.Header, *big.Int) (bindi
 	return m.loan, nil
 }
 
-func (m *settlementMarket) Settle(context.Context, *types.Header, bindings.IHedgeAttestorSettlement, *big.Int) error {
+func (m *settlementMarket) Settle(_ context.Context, _ *types.Header, msg bindings.IHedgeAttestorSettlement, payoff *big.Int) error {
 	m.submissions++
+	m.lastSettlement = msg
+	if payoff != nil {
+		m.lastPayoff = new(big.Int).Set(payoff)
+	}
 	return nil
 }
 

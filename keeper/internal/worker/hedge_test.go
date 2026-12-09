@@ -258,6 +258,9 @@ func TestUpgradeRestoresRetiredFundedPurchases(t *testing.T) {
 			if market.funds != tc.funds || trade.buys != 0 {
 				t.Fatalf("funding calls = %d, new buys = %d", market.funds, trade.buys)
 			}
+			if tc.funds == 1 {
+				assertFillAttestation(t, h, market, event, got, market.head.Time+nonnegativeSeconds(int64(h.SignatureTTL/time.Second)))
+			}
 			_, settleQueued, err := store.Read[chain.RequestEvent](ctx, h.Store, h.workBucket(settleWork), requestKey(event))
 			if err != nil || settleQueued != (tc.state == chain.RequestPending) {
 				t.Fatalf("settlement queued = %t, err = %v", settleQueued, err)
@@ -455,12 +458,15 @@ func TestPausePreservesFillUntilFundingCanResume(t *testing.T) {
 	if market.funds != 1 || trade.buys != 1 {
 		t.Fatalf("funds %d, buys %d after unpause", market.funds, trade.buys)
 	}
+	assertFillAttestation(t, h, market, event, lookupIntent(t, h, event), market.head.Time+nonnegativeSeconds(int64(h.SignatureTTL/time.Second)))
 }
 
 func hedgeFixture(t *testing.T) (Hedge, *hedgeMarket, *hedgeVenue, chain.RequestEvent, *time.Time) {
 	t.Helper()
 	now := time.Date(2026, 11, 20, 19, 0, 0, 0, time.UTC)
 	const seconds uint64 = 1_795_201_200
+	var ticker [32]byte
+	copy(ticker[:], "NVDA")
 	market := &hedgeMarket{
 		head:      &types.Header{Number: big.NewInt(3), Time: seconds},
 		finalized: &types.Header{Number: big.NewInt(2), Time: seconds - 1},
@@ -475,11 +481,44 @@ func hedgeFixture(t *testing.T) (Hedge, *hedgeMarket, *hedgeVenue, chain.Request
 	h := Hedge{
 		Requests: Requests{Store: store.New(filepath.Join(t.TempDir(), "floor.bolt")), Scope: "fixture"},
 		Chain:    market, Venue: trade, VenueTag: venue.SimulatedVenueTag, Account: "test",
-		ChainID: big.NewInt(31337), Market: common.Address{1}, Underlying: "NVDA",
+		ChainID: big.NewInt(31337), Market: common.Address{1}, Ticker: ticker, Underlying: "NVDA",
 		CallTimeout: time.Second, SignatureTTL: 30 * time.Second,
 		Now: func() time.Time { return now }, Logger: slog.New(slog.DiscardHandler),
 	}
 	return h, market, trade, chain.RequestEvent{ID: big.NewInt(1), BlockNumber: 2, BlockHash: market.finalized.Hash()}, &now
+}
+
+func assertFillAttestation(t *testing.T, h Hedge, market *hedgeMarket, event chain.RequestEvent, p Purchase, wantValidUntil uint64) {
+	t.Helper()
+	if p.Fill == nil {
+		t.Fatal("cannot assert attestation without a recorded fill")
+	}
+	identity, err := p.Fill.PurchaseIdentity(p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := market.lastFill
+	if got.Market != h.Market || got.RequestId == nil || got.RequestId.Cmp(event.ID) != 0 {
+		t.Fatalf("fill market/request = (%s, %v), want (%s, %v)", got.Market, got.RequestId, h.Market, event.ID)
+	}
+	if got.Venue == ([32]byte{}) || got.Venue != identity.Venue {
+		t.Fatalf("fill venue = %x, want %x", got.Venue, identity.Venue)
+	}
+	if got.Underlying == ([32]byte{}) || got.Underlying != h.Ticker {
+		t.Fatalf("fill underlying = %x, want %x", got.Underlying, h.Ticker)
+	}
+	if got.Strike == nil || got.Strike.Cmp(p.Fill.Strike) != 0 || got.Expiry != market.request.Expiry {
+		t.Fatalf("fill strike/expiry = (%v, %d), want (%v, %d)", got.Strike, got.Expiry, p.Fill.Strike, market.request.Expiry)
+	}
+	if got.Quantity == nil || got.Quantity.Cmp(p.Fill.Quantity) != 0 || got.Premium == nil || got.Premium.Cmp(p.Fill.Premium) != 0 {
+		t.Fatalf("fill quantity/premium = (%v, %v), want (%v, %v)", got.Quantity, got.Premium, p.Fill.Quantity, p.Fill.Premium)
+	}
+	if got.VenueRef != identity.Ref || got.ExecutionId != identity.ExecutionID {
+		t.Fatalf("fill ref/exec = (%x, %x), want (%x, %x)", got.VenueRef, got.ExecutionId, identity.Ref, identity.ExecutionID)
+	}
+	if got.ValidUntil != wantValidUntil {
+		t.Fatalf("fill validUntil = %d, want %d", got.ValidUntil, wantValidUntil)
+	}
 }
 
 func lookupIntent(t *testing.T, h Hedge, event chain.RequestEvent) Purchase {
@@ -508,6 +547,7 @@ type hedgeMarket struct {
 	events                             []chain.RequestEvent
 	requestReads, fundedReads          int
 	cancels, rejections, funds         int
+	lastFill                           bindings.IHedgeAttestorFill
 }
 
 func (m *hedgeMarket) Head(context.Context) (*types.Header, error)      { return m.head, nil }
@@ -553,8 +593,9 @@ func (m *hedgeMarket) Requests(context.Context, uint64, uint64) ([]chain.Request
 func (m *hedgeMarket) FundingEnabled(context.Context, *types.Header) (bool, error) {
 	return m.enabled, nil
 }
-func (m *hedgeMarket) Fund(context.Context, *types.Header, bindings.IHedgeAttestorFill) error {
+func (m *hedgeMarket) Fund(_ context.Context, _ *types.Header, fill bindings.IHedgeAttestorFill) error {
 	m.funds++
+	m.lastFill = fill
 	return nil
 }
 func (m *hedgeMarket) Reject(context.Context, *big.Int) error {
@@ -685,6 +726,7 @@ func TestExistingFillFundsAtOnchainCutoff(t *testing.T) {
 	if market.funds != 1 {
 		t.Fatal("onchain funding cutoff is inclusive for a completed fill")
 	}
+	assertFillAttestation(t, h, market, event, lookupIntent(t, h, event), market.cutoff())
 }
 
 func TestTreasuryAccountingWhileCancelPending(t *testing.T) {
