@@ -1,0 +1,210 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# Floor on Elysium: a lending protocol that holds lender deposits and borrower collateral,
+# with off-chain keepers that sign attestations and broadcast transactions. Reviews are tuned
+# for loss-of-funds risk first. Linters that CI already runs (forge lint, Slither, golangci-lint,
+# staticcheck, govulncheck, oxlint) are not duplicated here; CodeRabbit reads their results instead.
+
+language: en-US
+tone_instructions: >-
+  Review as a protocol security auditor for a lending system holding user funds. Be direct.
+  For each issue give the concrete failure scenario. Skip style nits that CI linters enforce.
+early_access: false
+
+reviews:
+  profile: assertive
+  request_changes_workflow: true
+  high_level_summary: true
+  review_status: true
+  commit_status: true
+  fail_commit_status: false
+  collapse_walkthrough: true
+  changed_files_summary: true
+  sequence_diagrams: true
+  assess_linked_issues: true
+  related_issues: true
+  related_prs: true
+  suggested_labels: false
+  auto_apply_labels: false
+  suggested_reviewers: false
+  poem: true
+  abort_on_close: true
+
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: true
+
+  path_filters:
+    - "!contracts/lib/**"
+    - "!contracts/.gas-snapshot"
+    - "!keeper/internal/bindings/contracts.gen.go"
+    - "!keeper/go.sum"
+    - "!app/pnpm-lock.yaml"
+    - "!research/uv.lock"
+    - "!research/data/**"
+    - "!**/.gitkeep"
+
+  path_instructions:
+    - path: "contracts/src/**/*.sol"
+      instructions: |
+        Production Solidity that custodies lender USDC and borrower collateral. Review as an auditor.
+        Prioritise, in order: loss or lock of funds, accounting and rounding errors, access control,
+        reentrancy, signature replay, price-input manipulation, and denial of exit paths.
+        Hard rules from CLAUDE.md; flag every violation:
+        - Checks-effects-interactions everywhere; nonReentrant on every external state-changing
+          function that moves tokens.
+        - SafeERC20 for all transfers. Fee-on-transfer and rebasing tokens are unsupported; received
+          amounts must be asserted (see libraries/ExactTransfer.sol).
+        - No tx.origin, no delegatecall, no inline assembly outside audited libraries, no unbounded loops.
+        - Every rounding operation states its direction in an adjacent comment, and the direction must
+          favour the vault or protocol, never the caller.
+        - Every state change emits an event.
+        - Exit paths (repay, cancelRequest after timeout, claim, vault withdrawal of idle funds) must not
+          depend on pause state, the price feed, or the attestor.
+        - Signatures: EIP-712 only, bound to chain and contract, single use, with expiry.
+        - No transient storage in production contracts until the Cancun opcode smoke test
+          (src/smoke/CancunOpcodeSmoke.sol) has passed on Elysium testnet.
+        - Errors use require with custom errors; no revert statements and no string messages.
+        - NatSpec must not use @notice or @dev tags. Comments only for irreducible constraints.
+        Also flag: changed parameter bounds, role or ownership changes, new external calls, storage
+        layout changes, and any arithmetic whose Go mirror in keeper/ would now disagree.
+    - path: "contracts/src/libraries/FloorMath.sol"
+      instructions: |
+        Core loan, payoff and auction math. Check overflow bounds, precision loss, and rounding direction
+        on every division. keeper/internal/worker/settle.go (putPayoff) mirrors the payoff formula and
+        must stay bit-for-bit consistent; flag any change that is not mirrored there.
+    - path: "contracts/src/views/**"
+      instructions: |
+        Price inputs for strike checks and settlement. Check staleness bounds, timestamp monotonicity,
+        decimal scaling, who may post marks, and whether a stale or missing mark can be used silently.
+    - path: "contracts/src/mocks/**"
+      instructions: |
+        Test-only mocks. They must stay clearly labelled as mock or simulated in names, symbols and
+        events, and must never be referenced by production contracts or deployment scripts for mainnet.
+    - path: "contracts/test/**"
+      instructions: |
+        Foundry tests, fuzz tests and invariants. Flag any deleted, skipped or loosened assertion,
+        invariant or fuzz bound; tests must never be weakened to pass. Flag vm.assume or bound() that
+        narrows the fuzz domain without reason, reverts asserted without the expected custom error
+        selector, and use of console instead of console2.
+    - path: "keeper/**/*.go"
+      instructions: |
+        Off-chain keepers that buy hedges, sign attestations with a signer key and broadcast
+        transactions. Hard rules; flag every violation:
+        - Context timeouts on every network call (RPC, venue, HTTP).
+        - Handlers are idempotent, keyed by request or loan id. Persist state before side effects.
+        - Never retry a venue Buy without reconciling via LookupPurchase first. No Buy before the
+          originating LoanRequested log is on the finalized chain.
+        - The HedgeVenue interface has no sell method. Do not add one.
+        - Keys come only from FLOOR_SIGNER_KEY_FILE and FLOOR_TX_KEY_FILE outside the repository. Keys,
+          signatures inputs and RPC URLs with credentials must never be logged.
+        - Only local Anvil (31337) and Elysium testnet (99801, behind allow_testnet) are allowed. Flag
+          anything that could broadcast to any other chain, especially a mainnet.
+        - Simulated venue fills, mock tokens and single-signer attestation must stay labelled as such in
+          logs and identifiers.
+        - Errors are wrapped with %w and never silently dropped on chain or store calls.
+        - Store (bbolt) changes that alter record shapes need a migration and a test.
+        - Worker logic uses the injected clock, not time.Now, so deadlines are testable.
+    - path: "keeper/**/*_test.go"
+      instructions: |
+        Flag weakened, skipped or deleted assertions. Prefer deterministic synchronisation over sleeps.
+        Tests that call t.Setenv must not call t.Parallel. Integration tests must target local Anvil only.
+    - path: "app/src/**"
+      instructions: |
+        Web app for lenders and borrowers. All amounts as bigint with on-chain decimals, never floats.
+        State renders from on-chain data. Simulated venue, mock tokens and single-signer attestation must
+        be visibly labelled. The app never handles private keys. Check chain id before any write.
+    - path: ".github/workflows/**"
+      instructions: |
+        Actions pinned to full commit SHAs, least-privilege permissions, no secrets reachable from fork
+        pull requests, and no pull_request_target that checks out the pull request head.
+    - path: "research/**"
+      instructions: |
+        Research scripts. Focus on correctness of the financial math and data handling; style is secondary.
+
+  pre_merge_checks:
+    docstrings:
+      mode: "off"
+    title:
+      mode: warning
+      requirements: "Conventional Commits: type(scope): summary, imperative mood, at most 72 characters."
+    description:
+      mode: warning
+    issue_assessment:
+      mode: "off"
+    custom_checks:
+      - name: "No keys or mainnet broadcast"
+        mode: error
+        instructions: |
+          Fail if the change adds a private key, mnemonic, keystore, API token, real RPC credential, or a
+          non-example .env file, or adds a code path that can sign or broadcast on any chain other than
+          local Anvil (31337) or Elysium testnet (99801).
+      - name: "Tests not weakened"
+        mode: error
+        instructions: |
+          Fail if the change deletes, skips, or loosens an existing test, assertion, invariant, or fuzz
+          bound, unless the pull request description explains why the old expectation was wrong.
+      - name: "Exit paths stay independent"
+        mode: error
+        instructions: |
+          Fail if repay, cancelRequest after timeout, claim, or vault withdrawal of idle funds gains a
+          dependency on pause state, the price feed, or the attestor.
+      - name: "No hedge sell path"
+        mode: error
+        instructions: |
+          Fail if the change adds a sell, close, or transfer method to the HedgeVenue interface or any
+          venue implementation. An option is bought once and held to expiry.
+      - name: "Simulation stays labelled"
+        mode: warning
+        instructions: |
+          Warn if mock tokens, simulated fills, or single-signer attestation lose their simulated or test
+          labelling in contract names, events, logs, or the UI.
+
+  tools:
+    github-checks:
+      enabled: true
+      timeout_ms: 900000
+    gitleaks:
+      enabled: true
+    actionlint:
+      enabled: true
+    shellcheck:
+      enabled: true
+    yamllint:
+      enabled: true
+    osvScanner:
+      enabled: true
+    ruff:
+      enabled: true
+    golangci-lint:
+      enabled: false
+    oxc:
+      enabled: false
+    eslint:
+      enabled: false
+    biome:
+      enabled: false
+    markdownlint:
+      enabled: false
+    languagetool:
+      enabled: false
+
+chat:
+  auto_reply: true
+
+knowledge_base:
+  opt_out: false
+  web_search:
+    enabled: true
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "CLAUDE.md"
+      - "keeper/README.md"
+  learnings:
+    scope: local
+  issues:
+    scope: local
+  pull_requests:
+    scope: local
