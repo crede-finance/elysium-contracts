@@ -266,6 +266,13 @@ func finalityTooSlow(head, finalized *types.Header, window uint64) bool {
 	return head.Number.Cmp(finalized.Number) < 0 || head.Time < finalized.Time || head.Time-finalized.Time >= window
 }
 
+// HedgeExecutionBudget returns the post-finality sizing budget for requestTimeout:
+// discovery pass, Venue.Quote call, quote validity before Venue.Buy, Venue.Buy call,
+// funding pass, and Fill attestation validity for on-chain inclusion.
+func HedgeExecutionBudget(pollInterval, callTimeout, quoteTTL, signatureTTL time.Duration) time.Duration {
+	return pollInterval + callTimeout + quoteTTL + callTimeout + pollInterval + signatureTTL
+}
+
 func confirmedAbsentAfterAttempt(p Purchase, absentAt time.Time) bool {
 	return len(p.Attempts) > 0 && !absentAt.IsZero() && !absentAt.Before(p.Attempts[len(p.Attempts)-1].Deadline)
 }

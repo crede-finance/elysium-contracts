@@ -1167,3 +1167,31 @@ func TestConfirmedAbsentTerminalRequestReleasesIntentRelay(t *testing.T) {
 		t.Fatalf("hedge work after retirement: queued=%t err=%v", queued, err)
 	}
 }
+
+func TestHedgeExecutionBudget(t *testing.T) {
+	t.Parallel()
+	if got := HedgeExecutionBudget(time.Second, 10*time.Second, 15*time.Second, 30*time.Second); got != 67*time.Second {
+		t.Fatalf("default HedgeExecutionBudget = %s, want 67s", got)
+	}
+	for _, tc := range []struct {
+		name         string
+		poll         time.Duration
+		callTimeout  time.Duration
+		quoteTTL     time.Duration
+		signatureTTL time.Duration
+		want         time.Duration
+	}{
+		{"poll contributes twice", 3 * time.Second, 10 * time.Second, 15 * time.Second, 30 * time.Second, 71 * time.Second},
+		{"call timeout contributes twice", time.Second, 12 * time.Second, 15 * time.Second, 30 * time.Second, 71 * time.Second},
+		{"quote ttl contributes once", time.Second, 10 * time.Second, 20 * time.Second, 30 * time.Second, 72 * time.Second},
+		{"signature ttl contributes once", time.Second, 10 * time.Second, 15 * time.Second, 45 * time.Second, 82 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := HedgeExecutionBudget(tc.poll, tc.callTimeout, tc.quoteTTL, tc.signatureTTL); got != tc.want {
+				t.Fatalf("HedgeExecutionBudget(%s, %s, %s, %s) = %s, want %s",
+					tc.poll, tc.callTimeout, tc.quoteTTL, tc.signatureTTL, got, tc.want)
+			}
+		})
+	}
+}
