@@ -724,7 +724,8 @@ func testLifecycle(t *testing.T, bin string, crash, reorg bool) {
 
 	if reorg {
 		waitFor(t, "hedgekeeper initial successful pass", func() bool {
-			return successfulPasses(t, obsAddr) >= 1
+			n, ok := successfulPasses(t, obsAddr)
+			return ok && n >= 1
 		})
 		var snapshot string
 		fixture.call(t, &snapshot, "evm_snapshot")
@@ -734,9 +735,15 @@ func testLifecycle(t *testing.T, bin string, crash, reorg bool) {
 		if err != nil || finalized.Number.Cmp(removed.BlockNumber) >= 0 {
 			t.Fatalf("fixture request was not unfinalized: head=%v err=%v", finalized, err)
 		}
-		before := successfulPasses(t, obsAddr)
+		var before uint64
+		waitFor(t, "hedgekeeper pass baseline", func() bool {
+			var ok bool
+			before, ok = successfulPasses(t, obsAddr)
+			return ok
+		})
 		waitFor(t, "hedgekeeper passes while request is unfinalized", func() bool {
-			return successfulPasses(t, obsAddr) >= before+3
+			n, ok := successfulPasses(t, obsAddr)
+			return ok && n >= before+3
 		})
 		first := fixture.purchase(t, 1)
 		if first != nil {
@@ -1245,7 +1252,7 @@ func freeLoopbackAddr(t *testing.T) string {
 	return address
 }
 
-func successfulPasses(t *testing.T, addr string) uint64 {
+func successfulPasses(t *testing.T, addr string) (uint64, bool) {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/metrics", nil)
 	if err != nil {
@@ -1253,11 +1260,11 @@ func successfulPasses(t *testing.T, addr string) uint64 {
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return 0
+		return 0, false
 	}
 	var total, failed uint64
 	var haveTotal, haveFailed bool
@@ -1278,10 +1285,10 @@ func successfulPasses(t *testing.T, addr string) uint64 {
 			}
 		}
 	}
-	if !haveTotal || !haveFailed || total < failed {
-		return 0
+	if err := scanner.Err(); err != nil || !haveTotal || !haveFailed || total < failed {
+		return 0, false
 	}
-	return total - failed
+	return total - failed, true
 }
 
 func stopProcess(cmd *exec.Cmd) {
