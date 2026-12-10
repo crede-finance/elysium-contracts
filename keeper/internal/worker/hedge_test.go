@@ -1111,3 +1111,59 @@ func TestRejectWithoutExecution(t *testing.T) {
 		})
 	}
 }
+
+func TestConfirmedAbsentTerminalRequestReleasesIntentRelay(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h, market, trade, event, now := hedgeFixture(t)
+	trade.quoteTTL = time.Second
+	trade.buyErr = context.DeadlineExceeded
+	if err := h.Store.Update(ctx, func(tx store.Tx) error {
+		return tx.Put(h.workBucket(hedgeWork), requestKey(event), event)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.handle(ctx, market.finalized, event); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("seed attempt: %v", err)
+	}
+	market.request.Status = chain.RequestCancelled
+	trade.buyErr = nil
+
+	// Pre-deadline absence must keep the intent open and its relay pinned.
+	trade.lookupErr = venue.ErrPurchaseNotFound
+	if err := h.handle(ctx, market.finalized, event); err != nil {
+		t.Fatal(err)
+	}
+	relays, err := h.OpenIntentRelays(ctx)
+	if err != nil || len(relays) != 1 || relays[0] != (common.Address{1}) {
+		t.Fatalf("pre-deadline relays = %v, err = %v; want [0x01...]", relays, err)
+	}
+
+	// Post-deadline pending lookup must still keep the relay pinned.
+	*now = trade.deadline
+	trade.lookupErr = venue.ErrPurchasePending
+	if err := h.handle(ctx, market.finalized, event); !errors.Is(err, venue.ErrPurchasePending) {
+		t.Fatalf("pending lookup: %v", err)
+	}
+	relays, err = h.OpenIntentRelays(ctx)
+	if err != nil || len(relays) != 1 {
+		t.Fatalf("pending lookup relays = %v, err = %v; want 1", relays, err)
+	}
+
+	// Post-deadline confirmed absence persists verified unfilled, retires work, and releases the relay.
+	trade.lookupErr = venue.ErrPurchaseNotFound
+	if err := h.handle(ctx, market.finalized, event); err != nil {
+		t.Fatal(err)
+	}
+	p := lookupIntent(t, h, event)
+	if p.Status != purchaseUnfilled || !p.UnfilledVerified {
+		t.Fatalf("retired intent = %+v, want verified unfilled", p)
+	}
+	relays, err = h.OpenIntentRelays(ctx)
+	if err != nil || len(relays) != 0 {
+		t.Fatalf("relays after retirement = %v, err = %v; want empty", relays, err)
+	}
+	if _, queued, err := store.Read[chain.RequestEvent](ctx, h.Store, h.workBucket(hedgeWork), requestKey(event)); err != nil || queued {
+		t.Fatalf("hedge work after retirement: queued=%t err=%v", queued, err)
+	}
+}
