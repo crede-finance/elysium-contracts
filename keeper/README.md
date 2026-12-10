@@ -54,8 +54,9 @@ Prometheus-format `/metrics`. Use a different port for each keeper process. Read
 the latest pass to succeed within `max(3 * poll_interval + rpc_timeout, 2m)`. Per-request failures make
 `/healthz` unready while the keeper continues processing other requests. Liveness (`/livez`) returns 200
 while any pass (successful or failed) completes within `max(readiness_window, 10m)`, measured from the later
-of process start and the last completed pass so initial history indexing and long passes do not trigger
-restart loops. `/metrics` exposes cumulative and latest-pass pass and work failure counts, `floor_keeper_ready`,
+of process start and the last completed pass. This keeps initial history indexing and slow passes from
+triggering restart loops as long as they finish within that liveness window; configure additional startup
+probe allowance if initial indexing from `deployment_block` can exceed it. `/metrics` exposes cumulative and latest-pass pass and work failure counts, `floor_keeper_ready`,
 `floor_keeper_last_pass_duration_seconds` (omitted before the first pass), `floor_keeper_info{role,chain_id,market}`,
 and for `hedgekeeper` (once sampled) `floor_keeper_finality_lag_seconds`, `floor_keeper_funding_window_seconds`,
 and `floor_keeper_finality_sample_timestamp_seconds`. The listener is disabled when the setting is empty.
