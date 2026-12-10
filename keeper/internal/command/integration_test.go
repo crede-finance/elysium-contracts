@@ -3,20 +3,22 @@
 package command
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-
 	"fmt"
 	"log/slog"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -709,12 +711,22 @@ func testLifecycle(t *testing.T, bin string, crash, reorg bool) {
 	stopProcess(relayProcess)
 
 	var hedge *exec.Cmd
+	var hedgeLog, obsAddr string
 	var originalFill venue.Fill
 	if !crash {
-		hedge = startProcess(t, filepath.Join(bin, "hedgekeeper"), env)
+		hedgeEnv := env
+		if reorg {
+			obsAddr = freeLoopbackAddr(t)
+			hedgeEnv = append(slices.Clone(env), "FLOOR_OBSERVABILITY_ADDR="+obsAddr)
+		}
+		hedge, hedgeLog = startProcessWithLog(t, filepath.Join(bin, "hedgekeeper"), hedgeEnv)
 	}
 
 	if reorg {
+		waitFor(t, "hedgekeeper initial successful pass", func() bool {
+			n, ok := successfulPasses(t, obsAddr)
+			return ok && n >= 1
+		})
 		var snapshot string
 		fixture.call(t, &snapshot, "evm_snapshot")
 		removed := fixture.send(t, fixture.borrower, fixture.market, market.PackRequestLoan(
@@ -723,11 +735,31 @@ func testLifecycle(t *testing.T, bin string, crash, reorg bool) {
 		if err != nil || finalized.Number.Cmp(removed.BlockNumber) >= 0 {
 			t.Fatalf("fixture request was not unfinalized: head=%v err=%v", finalized, err)
 		}
-		// Give the actual hedgekeeper several passes to observe the unsafe request.
-		time.Sleep(250 * time.Millisecond)
+		var before uint64
+		waitFor(t, "hedgekeeper pass baseline", func() bool {
+			var ok bool
+			before, ok = successfulPasses(t, obsAddr)
+			return ok
+		})
+		waitFor(t, "hedgekeeper passes while request is unfinalized", func() bool {
+			n, ok := successfulPasses(t, obsAddr)
+			return ok && n >= before+3
+		})
 		first := fixture.purchase(t, 1)
 		if first != nil {
 			t.Fatalf("unfinalized request authorized a purchase: %+v", first)
+		}
+		id1, err := venue.NewPurchaseID(fixture.client.ChainID, fixture.market, big.NewInt(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		logBytes, err := os.ReadFile(hedgeLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logText := string(logBytes)
+		if strings.Contains(logText, "hedge execution recorded") || strings.Contains(logText, id1.Key()) {
+			t.Fatalf("unfinalized request produced hedgekeeper purchase log:\n%s", logText)
 		}
 		var reverted bool
 		fixture.call(t, &reverted, "evm_revert", snapshot)
@@ -1178,6 +1210,12 @@ func (f *anvilFixture) call(t *testing.T, into any, method string, args ...any) 
 
 func startProcess(t *testing.T, executable string, env []string, args ...string) *exec.Cmd {
 	t.Helper()
+	cmd, _ := startProcessWithLog(t, executable, env, args...)
+	return cmd
+}
+
+func startProcessWithLog(t *testing.T, executable string, env []string, args ...string) (*exec.Cmd, string) {
+	t.Helper()
 	cmd := exec.CommandContext(t.Context(), executable, args...)
 	cmd.Env = env
 	logPath := filepath.Join(t.TempDir(), "process.log")
@@ -1198,7 +1236,59 @@ func startProcess(t *testing.T, executable string, env []string, args ...string)
 			t.Logf("%s output:\n%s", filepath.Base(executable), out)
 		}
 	})
-	return cmd
+	return cmd, logPath
+}
+
+func freeLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return address
+}
+
+func successfulPasses(t *testing.T, addr string) (uint64, bool) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/metrics", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return 0, false
+	}
+	var total, failed uint64
+	var haveTotal, haveFailed bool
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) != 2 {
+			continue
+		}
+		switch fields[0] {
+		case "floor_keeper_passes_total":
+			if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+				total, haveTotal = v, true
+			}
+		case "floor_keeper_failed_passes_total":
+			if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+				failed, haveFailed = v, true
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil || !haveTotal || !haveFailed || total < failed {
+		return 0, false
+	}
+	return total - failed, true
 }
 
 func stopProcess(cmd *exec.Cmd) {

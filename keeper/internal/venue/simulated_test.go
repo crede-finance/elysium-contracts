@@ -1,10 +1,15 @@
 package venue
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"math"
 	"math/big"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,12 +17,15 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/crede-finance/floor/keeper/internal/pricing"
 	"github.com/crede-finance/floor/keeper/internal/store"
 )
 
 type relayHistory struct {
 	observations map[common.Address][]Observation
 	err          error
+	spot         *big.Int
+	spotErr      error
 }
 
 func (h relayHistory) History(_ context.Context, relay common.Address, _ string, _, _ time.Time) ([]Observation, error) {
@@ -25,6 +33,12 @@ func (h relayHistory) History(_ context.Context, relay common.Address, _ string,
 }
 
 func (h relayHistory) Spot(_ context.Context, _ common.Address, _ string) (*big.Int, error) {
+	if h.spotErr != nil {
+		return nil, h.spotErr
+	}
+	if h.spot != nil {
+		return h.spot, nil
+	}
 	return big.NewInt(100), nil
 }
 
@@ -230,5 +244,306 @@ func TestRetriedQuoteKeepsPricingRelayAfterRestart(t *testing.T) {
 	got, err := restarted.Settlement(ctx, fill.Ref)
 	if err != nil || got.Price.Cmp(big.NewInt(68)) != 0 {
 		t.Fatalf("saved quote settled using a different relay: %+v, %v", got, err)
+	}
+}
+
+func TestSimulatedQuoteBlackScholesPricing(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	expiry := time.Date(2026, 11, 27, 20, 0, 0, 0, time.UTC)
+	now := expiry.Add(-7 * 24 * time.Hour)
+	e18 := new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
+	scale := new(big.Int).Exp(big.NewInt(10), big.NewInt(30), nil)
+	spot := new(big.Int).Mul(big.NewInt(100), e18)
+	strike := new(big.Int).Mul(big.NewInt(90), e18)
+	qty := new(big.Int).Mul(big.NewInt(1), e18)
+	spec := PutSpec{Underlying: "NVDA", Strike: strike, Expiry: expiry, Quantity: qty}
+	relay := common.Address{9}
+
+	const vol = 0.6
+	const spreadBPS uint64 = 250
+	v := SimulatedVenue{
+		Store:      store.New(filepath.Join(t.TempDir(), "floor.bolt")),
+		Relay:      relay,
+		Marks:      relayHistory{spot: spot},
+		PriceScale: scale,
+		Volatility: vol,
+		SpreadBPS:  spreadBPS,
+		QuoteTTL:   15 * time.Second,
+		Now:        func() time.Time { return now },
+	}
+	q, err := v.Quote(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawPut, err := pricing.Put(float64Of(spot), float64Of(strike), expiry.Sub(now), vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exactAsk := rawPut * (1 + float64(spreadBPS)/10_000) * float64Of(qty) / float64Of(scale)
+	if exactAsk == math.Floor(exactAsk) {
+		t.Fatalf("test inputs produced an integer ask (%f), cannot verify ceiling rounding", exactAsk)
+	}
+	wantPremium, _ := new(big.Float).SetFloat64(math.Ceil(exactAsk)).Int(nil)
+	if q.Premium.Cmp(wantPremium) != 0 {
+		t.Fatalf("premium = %s, want %s", q.Premium, wantPremium)
+	}
+	if q.SettlementRelay != relay {
+		t.Fatalf("settlement relay = %s, want %s", q.SettlementRelay, relay)
+	}
+	if !q.ValidUntil.Equal(now.Add(v.QuoteTTL)) {
+		t.Fatalf("validUntil = %v, want %v", q.ValidUntil, now.Add(v.QuoteTTL))
+	}
+
+	// When QuoteTTL reaches past expiry, ValidUntil caps at expiry.
+	nearExpiry := v
+	nearExpiry.Now = func() time.Time { return expiry.Add(-5 * time.Second) }
+	qNear, err := nearExpiry.Quote(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !qNear.ValidUntil.Equal(expiry) {
+		t.Fatalf("near-expiry validUntil = %v, want %v", qNear.ValidUntil, expiry)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		scale *big.Int
+	}{
+		{"nil price scale", nil},
+		{"zero price scale", big.NewInt(0)},
+		{"negative price scale", big.NewInt(-1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bad := v
+			bad.PriceScale = tc.scale
+			if _, err := bad.Quote(ctx, spec); err == nil {
+				t.Fatalf("accepted %s", tc.name)
+			}
+		})
+	}
+
+	spotFail := v
+	spotErr := errors.New("relay spot unavailable")
+	spotFail.Marks = relayHistory{spotErr: spotErr}
+	if _, err := spotFail.Quote(ctx, spec); !errors.Is(err, spotErr) {
+		t.Fatalf("spot error = %v, want %v", err, spotErr)
+	}
+}
+
+func TestSimulatedVenueRejectsUnlistedExpiries(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	base := time.Date(2026, 11, 20, 20, 0, 0, 0, time.UTC)
+	now := base.Add(-2 * time.Hour)
+	v := SimulatedVenue{
+		Store:      store.New(filepath.Join(t.TempDir(), "floor.bolt")),
+		Relay:      common.Address{1},
+		Marks:      relayHistory{},
+		PriceScale: big.NewInt(1),
+		Volatility: 0.6,
+		QuoteTTL:   time.Minute,
+		Now:        func() time.Time { return now },
+	}
+	q := Quote{Premium: big.NewInt(1), ValidUntil: now.Add(time.Minute), SettlementRelay: v.Relay}
+	for _, tc := range []struct {
+		name   string
+		expiry time.Time
+	}{
+		{"wrong hour", time.Date(2026, 11, 20, 19, 0, 0, 0, time.UTC)},
+		{"nonzero minute", time.Date(2026, 11, 20, 20, 1, 0, 0, time.UTC)},
+		{"nonzero second", time.Date(2026, 11, 20, 20, 0, 1, 0, time.UTC)},
+		{"nonzero nanosecond", time.Date(2026, 11, 20, 20, 0, 0, 1, time.UTC)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spec := PutSpec{Underlying: "NVDA", Strike: big.NewInt(90), Expiry: tc.expiry, Quantity: big.NewInt(10)}
+			if _, err := v.Quote(ctx, spec); !errors.Is(err, ErrExpiryNotListed) {
+				t.Fatalf("Quote(%s) err = %v, want ErrExpiryNotListed", tc.name, err)
+			}
+			if _, err := v.Buy(ctx, PurchaseID{1}, spec, q, now.Add(time.Minute)); !errors.Is(err, ErrExpiryNotListed) {
+				t.Fatalf("Buy(%s) err = %v, want ErrExpiryNotListed", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestSimulatedSettlementTieBreaksEqualTimestamps(t *testing.T) {
+	t.Parallel()
+	expiry := time.Date(2026, 11, 20, 20, 0, 0, 0, time.UTC)
+	ts := expiry.Add(-10 * time.Second)
+	relay := common.Address{1}
+	for _, tc := range []struct {
+		name string
+		obs  []Observation
+		want int64
+	}{
+		{
+			name: "higher block wins ascending",
+			obs: []Observation{
+				{Price: big.NewInt(70), Timestamp: ts, IncludedAt: expiry, BlockNumber: 10, LogIndex: 5},
+				{Price: big.NewInt(80), Timestamp: ts, IncludedAt: expiry, BlockNumber: 11, LogIndex: 1},
+			},
+			want: 80,
+		},
+		{
+			name: "higher block wins descending",
+			obs: []Observation{
+				{Price: big.NewInt(80), Timestamp: ts, IncludedAt: expiry, BlockNumber: 11, LogIndex: 1},
+				{Price: big.NewInt(70), Timestamp: ts, IncludedAt: expiry, BlockNumber: 10, LogIndex: 5},
+			},
+			want: 80,
+		},
+		{
+			name: "higher log index wins ascending",
+			obs: []Observation{
+				{Price: big.NewInt(70), Timestamp: ts, IncludedAt: expiry, BlockNumber: 10, LogIndex: 2},
+				{Price: big.NewInt(82), Timestamp: ts, IncludedAt: expiry, BlockNumber: 10, LogIndex: 7},
+			},
+			want: 82,
+		},
+		{
+			name: "higher log index wins descending",
+			obs: []Observation{
+				{Price: big.NewInt(82), Timestamp: ts, IncludedAt: expiry, BlockNumber: 10, LogIndex: 7},
+				{Price: big.NewInt(70), Timestamp: ts, IncludedAt: expiry, BlockNumber: 10, LogIndex: 2},
+			},
+			want: 82,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			now := expiry.Add(-time.Hour)
+			v := SimulatedVenue{
+				Store: store.New(filepath.Join(t.TempDir(), "floor.bolt")),
+				Relay: relay,
+				Marks: relayHistory{observations: map[common.Address][]Observation{relay: tc.obs}},
+				Now:   func() time.Time { return now },
+			}
+			spec := PutSpec{Underlying: "NVDA", Strike: big.NewInt(90), Expiry: expiry, Quantity: big.NewInt(10)}
+			q := Quote{Premium: big.NewInt(1), ValidUntil: expiry, SettlementRelay: relay}
+			fill, err := v.Buy(ctx, PurchaseID{1}, spec, q, expiry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := v.Settlement(ctx, fill.Ref)
+			if err != nil || got.Price.Int64() != tc.want {
+				t.Fatalf("settlement = %+v, err = %v; want price %d", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSimulatedSettlementStrikeFallbackLogsOnce(t *testing.T) {
+	t.Parallel()
+	expiry := time.Date(2026, 11, 20, 20, 0, 0, 0, time.UTC)
+	relay := common.Address{1}
+	for _, tc := range []struct {
+		name string
+		obs  []Observation
+	}{
+		{"missing history", nil},
+		{"stale mark", []Observation{{Price: big.NewInt(60), Timestamp: expiry.Add(-61 * time.Second), IncludedAt: expiry}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			now := expiry.Add(-time.Hour)
+			var logs bytes.Buffer
+			v := SimulatedVenue{
+				Store:  store.New(filepath.Join(t.TempDir(), "floor.bolt")),
+				Relay:  relay,
+				Marks:  relayHistory{observations: map[common.Address][]Observation{relay: tc.obs}},
+				Now:    func() time.Time { return now },
+				Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+			}
+			spec := PutSpec{Underlying: "NVDA", Strike: big.NewInt(90), Expiry: expiry, Quantity: big.NewInt(10)}
+			q := Quote{Premium: big.NewInt(1), ValidUntil: expiry, SettlementRelay: relay}
+			fill, err := v.Buy(ctx, PurchaseID{1}, spec, q, expiry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, err := v.Settlement(ctx, fill.Ref)
+			if err != nil || first.Price.Cmp(spec.Strike) != 0 || !first.SettledAt.Equal(expiry) {
+				t.Fatalf("first settlement = %+v, err = %v; want strike %s", first, err, spec.Strike)
+			}
+			if count := strings.Count(logs.String(), "SIM settlement used strike"); count != 1 {
+				t.Fatalf("warning count after first read = %d, want 1; logs:\n%s", count, logs.String())
+			}
+			beforeSecond := logs.String()
+			second, err := v.Settlement(ctx, fill.Ref)
+			if err != nil || second.Price.Cmp(spec.Strike) != 0 || !second.SettledAt.Equal(expiry) {
+				t.Fatalf("second settlement = %+v, err = %v", second, err)
+			}
+			if logs.String() != beforeSecond {
+				t.Fatalf("second read logged again:\n%s", logs.String())
+			}
+		})
+	}
+}
+
+func TestSimulatedVenueOpenRelays(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	expiry := time.Date(2026, 11, 20, 20, 0, 0, 0, time.UTC)
+	now := expiry.Add(-time.Hour)
+	relayOpen1 := common.Address{1}
+	relayOpen2 := common.Address{2}
+	relaySettled := common.Address{3}
+	relayUnfilled := common.Address{4}
+
+	db := store.New(filepath.Join(t.TempDir(), "floor.bolt"))
+	v := SimulatedVenue{
+		Store: db,
+		Scope: "fixture",
+		Marks: relayHistory{observations: map[common.Address][]Observation{
+			relaySettled: {{Price: big.NewInt(75), Timestamp: expiry, IncludedAt: expiry}},
+		}},
+		Now: func() time.Time { return now },
+	}
+	spec := PutSpec{Underlying: "NVDA", Strike: big.NewInt(90), Expiry: expiry, Quantity: big.NewInt(10)}
+	deadline := now.Add(time.Minute)
+
+	for i, relay := range []common.Address{relayOpen1, relayOpen2, relaySettled} {
+		q := Quote{Premium: big.NewInt(1), ValidUntil: deadline, SettlementRelay: relay}
+		fill, err := v.Buy(ctx, PurchaseID{byte(i + 1)}, spec, q, deadline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if relay == relaySettled {
+			if _, err := v.Settlement(ctx, fill.Ref); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Unfilled execution at the exclusive deadline.
+	expiredVenue := v
+	expiredVenue.Now = func() time.Time { return deadline }
+	qUnfilled := Quote{Premium: big.NewInt(1), ValidUntil: expiry, SettlementRelay: relayUnfilled}
+	if _, err := expiredVenue.Buy(ctx, PurchaseID{4}, spec, qUnfilled, deadline); !errors.Is(err, ErrPurchaseUnfilled) {
+		t.Fatalf("expected unfilled purchase, got %v", err)
+	}
+
+	// Open execution with zero relay should be ignored.
+	zeroID := PurchaseID{5}
+	if err := db.Update(ctx, func(tx store.Tx) error {
+		return tx.Put(v.bucket(), zeroID.SimulatedSettlementRef(), simulatedExecution{
+			Fill: Fill{Venue: SimulatedVenueTag, Ref: zeroID.SimulatedSettlementRef(), ExecutionID: zeroID.Key()},
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := v.OpenRelays(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.SortFunc(got, common.Address.Cmp)
+	want := []common.Address{relayOpen1, relayOpen2}
+	if !slices.Equal(got, want) {
+		t.Fatalf("OpenRelays = %v, want %v", got, want)
 	}
 }

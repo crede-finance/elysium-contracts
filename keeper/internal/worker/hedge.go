@@ -84,6 +84,30 @@ func (h Hedge) Run(ctx context.Context) error {
 
 func (r Requests) purchaseBucket() string { return "hedge-purchases/" + r.Scope }
 
+func (p Purchase) awaitingReconciliation() bool {
+	return p.Fill == nil && (p.Status != purchaseUnfilled || !p.UnfilledVerified)
+}
+
+// OpenIntentRelays returns relays pinned by unreconciled simulated purchase intents.
+func (r Requests) OpenIntentRelays(ctx context.Context) ([]common.Address, error) {
+	purchases, err := store.Each[Purchase](ctx, r.Store, r.purchaseBucket())
+	if err != nil {
+		return nil, fmt.Errorf("read simulated purchase intents: %w", err)
+	}
+	var relays []common.Address
+	for _, p := range purchases {
+		if p.Venue != venue.SimulatedVenueTag || !p.awaitingReconciliation() {
+			continue
+		}
+		for _, attempt := range p.Attempts {
+			if attempt.Quote.SettlementRelay != (common.Address{}) {
+				relays = append(relays, attempt.Quote.SettlementRelay)
+			}
+		}
+	}
+	return relays, nil
+}
+
 func (h Hedge) bucket() string { return h.purchaseBucket() }
 
 func (h Hedge) handle(ctx context.Context, finalized *types.Header, event chain.RequestEvent) error {
@@ -124,7 +148,7 @@ func (h Hedge) handle(ctx context.Context, finalized *types.Header, event chain.
 
 	var absentAt time.Time
 	var lookupErr error
-	if found && p.Fill == nil && (p.Status != purchaseUnfilled || !p.UnfilledVerified) {
+	if found && p.awaitingReconciliation() {
 		p, absentAt, lookupErr = h.lookup(ctx, p)
 	}
 	var classificationErr error
@@ -152,7 +176,14 @@ func (h Hedge) handle(ctx context.Context, finalized *types.Header, event chain.
 				return h.complete(ctx, hedgeWork, event)
 			}
 		}
-		if !found || (p.Fill == nil && confirmedAbsentAfterAttempts(p, absentAt)) {
+		if !found {
+			return h.complete(ctx, hedgeWork, event)
+		}
+		if p.Fill == nil && confirmedAbsentAfterAttempts(p, absentAt) {
+			retired, err := h.recordConfirmedUnfilled(ctx, p, absentAt)
+			if err != nil || !retired {
+				return err
+			}
 			return h.complete(ctx, hedgeWork, event)
 		}
 		return nil
@@ -416,6 +447,40 @@ func (h Hedge) rejectWithoutExecution(ctx context.Context, p Purchase, cutoff ti
 		return nil
 	}
 	return h.reject(ctx, p.Origin.ID)
+}
+
+func (h Hedge) recordConfirmedUnfilled(ctx context.Context, p Purchase, absentAt time.Time) (bool, error) {
+	var retired bool
+	err := h.Store.Update(ctx, func(tx store.Tx) error {
+		key := p.ID.Key()
+		var current Purchase
+		found, err := tx.Get(h.bucket(), key, &current)
+		if err != nil {
+			return fmt.Errorf("read intent before retiring unfilled purchase: %w", err)
+		}
+		if !found {
+			retired = true
+			return nil
+		}
+		if current.Fill != nil {
+			return nil
+		}
+		if current.Status == purchaseUnfilled && current.UnfilledVerified {
+			retired = true
+			return nil
+		}
+		if current.Status != "" || !confirmedAbsentAfterAttempts(current, absentAt) {
+			return nil
+		}
+		current.Status = purchaseUnfilled
+		current.UnfilledVerified = true
+		retired = true
+		return tx.Put(h.bucket(), key, current)
+	})
+	if err != nil {
+		return false, fmt.Errorf("store confirmed unfilled purchase: %w", err)
+	}
+	return retired, nil
 }
 
 func (h Hedge) reject(ctx context.Context, id *big.Int) error {

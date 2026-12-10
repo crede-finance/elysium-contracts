@@ -49,10 +49,17 @@ signed entries whose creation anchor was replaced or whose provenance is incompl
 journal formats without a market scope. Quarantined entries remain under `orphaned-transactions/` in bbolt. Older contracts without `deploymentBlock()`
 require access to historical code so the keeper can identify their creation block.
 
-Set `observability_addr` to a host and port, such as `127.0.0.1:9101`, to expose `/healthz` and
-Prometheus-format `/metrics`. Use a different port for each keeper process. Readiness requires a recent successful pass. Per-request failures make the latest pass unready while the keeper continues
-processing other requests. The metrics expose the cumulative and latest-pass work failure counts.
-The listener is disabled when the setting is empty.
+Set `observability_addr` to a host and port, such as `127.0.0.1:9101`, to expose `/healthz`, `/livez`, and
+Prometheus-format `/metrics`. Use a different port for each keeper process. Readiness (`/healthz`) requires
+the latest pass to succeed within `max(3 * poll_interval + rpc_timeout, 2m)`. Per-request failures make
+`/healthz` unready while the keeper continues processing other requests. Liveness (`/livez`) returns 200
+while any pass (successful or failed) completes within `max(readiness_window, 10m)`, measured from the later
+of process start and the last completed pass. This keeps initial history indexing and slow passes from
+triggering restart loops as long as they finish within that liveness window; configure additional startup
+probe allowance if initial indexing from `deployment_block` can exceed it. `/metrics` exposes cumulative and latest-pass pass and work failure counts, `floor_keeper_ready`,
+`floor_keeper_last_pass_duration_seconds` (omitted before the first pass), `floor_keeper_info{role,chain_id,market}`,
+and for `hedgekeeper` (once sampled) `floor_keeper_finality_lag_seconds`, `floor_keeper_funding_window_seconds`,
+and `floor_keeper_finality_sample_timestamp_seconds`. The listener is disabled when the setting is empty.
 
 A static heartbeat on the updated relay uses the timestamp of its inclusion block and reports zero as its
 HyperCore height. Older pinned relays can still receive marks from advancing canonical head timestamps.
