@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -2078,4 +2079,113 @@ func testPendingCancellationCooldown(t *testing.T, acknowledged, restoreAuthoriz
 		t.Fatalf("restored action did not mine: %v", err)
 	}
 	f.waitMark(t, priceUnits(100))
+}
+
+func TestAnvilMeasureFinality(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	t.Cleanup(cancel)
+
+	bin := t.TempDir()
+	build := exec.CommandContext(ctx, "go", "build", "-o", bin+string(os.PathSeparator), "./cmd/hedgekeeper")
+	build.Dir = "../.."
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build hedgekeeper: %v\n%s", err, out)
+	}
+
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	_, port, err := net.SplitHostPort(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	startProcess(t, "anvil", append(os.Environ(), "RUST_LOG=error"),
+		"--host", "127.0.0.1", "--port", port, "--hardfork", "cancun",
+		"--chain-id", "31337", "--slots-in-an-epoch", "1", "--block-time", "1", "--quiet")
+
+	endpoint := "http://" + address
+	client, err := ethclient.DialContext(ctx, endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	waitFor(t, "anvil ready", func() bool {
+		_, err := client.ChainID(ctx)
+		return err == nil
+	})
+
+	csvPath := filepath.Join(t.TempDir(), "finality.csv")
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, filepath.Join(bin, "hedgekeeper"),
+		"--measure-finality", "--duration", "5s", "--interval", "500ms", "--csv", csvPath)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	var env []string
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "FLOOR_") && !strings.HasPrefix(entry, "ELYSIUM_") && !strings.HasPrefix(entry, "ANVIL_") {
+			env = append(env, entry)
+		}
+	}
+	cmd.Env = append(env,
+		"FLOOR_CHAIN_ID=31337",
+		"FLOOR_RPC_URL="+endpoint,
+		"FLOOR_KEEPER_CONFIG=",
+	)
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("hedgekeeper --measure-finality failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+
+	var summary finalitySummary
+	if err := json.Unmarshal(stdout.Bytes(), &summary); err != nil {
+		t.Fatalf("decode stdout JSON: %v\nstdout:\n%s", err, stdout.String())
+	}
+	if summary.ChainID != 31337 || !summary.Completed {
+		t.Fatalf("unexpected chain/completed: %+v", summary)
+	}
+	if summary.SamplesSucceeded == 0 || summary.RPCErrors != 0 || summary.Anomalies != 0 || summary.Gaps != 0 {
+		t.Fatalf("unexpected sample counts: %+v", summary)
+	}
+	if summary.TimestampLagSeconds.Max == nil || *summary.TimestampLagSeconds.Max < 1 {
+		t.Fatalf("expected timestamp lag max >= 1, got %+v", summary.TimestampLagSeconds)
+	}
+	if summary.TimeToFinalitySeconds.Count == 0 || summary.TimeToFinalitySeconds.Max == nil || *summary.TimeToFinalitySeconds.Max <= 0 {
+		t.Fatalf("expected positive TTF samples, got %+v", summary.TimeToFinalitySeconds)
+	}
+	if summary.HeadStalenessSeconds.Count == 0 {
+		t.Fatalf("expected head staleness samples, got %+v", summary.HeadStalenessSeconds)
+	}
+	if summary.ExecutionBudgetSeconds != 67 {
+		t.Fatalf("execution_budget_seconds = %d, want 67", summary.ExecutionBudgetSeconds)
+	}
+	wantRecommended := recommendTimeoutSeconds(*summary.TimeToFinalitySeconds.Max, 67*time.Second)
+	if summary.RecommendedRequestTimeoutSeconds == nil || *summary.RecommendedRequestTimeoutSeconds != wantRecommended || *summary.RecommendedRequestTimeoutSeconds != 120 {
+		t.Fatalf("recommended = %v, want %d (120 on anvil)", summary.RecommendedRequestTimeoutSeconds, wantRecommended)
+	}
+	if !summary.WindowValid {
+		t.Fatalf("window_valid = false: %q", summary.WindowError)
+	}
+
+	// #nosec G304 -- Test reads its own temporary CSV file.
+	rawCSV, err := os.ReadFile(csvPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawCSV), endpoint) || strings.Contains(string(rawCSV), address) {
+		t.Fatalf("CSV leaked RPC URL or address:\n%s", rawCSV)
+	}
+	rows, err := csv.NewReader(bytes.NewReader(rawCSV)).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) == 0 || rows[0][0] != "sampled_at" {
+		t.Fatalf("unexpected CSV header: %v", rows)
+	}
+	if nonnegativeUint64(int64(len(rows)-1)) != summary.SamplesAttempted {
+		t.Fatalf("CSV data rows = %d, want samples_attempted = %d", len(rows)-1, summary.SamplesAttempted)
+	}
 }

@@ -33,6 +33,9 @@ func Main(role string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if len(os.Args) >= 2 && role == "hedgekeeper" && os.Args[1] == "--measure-finality" {
+		return runMeasureFinality(ctx, role, os.Args[2:])
+	}
 	upgradeOnly := len(os.Args) == 2 && role == "hedgekeeper" && os.Args[1] == "--upgrade-state"
 	cfg, err := loadConfig(os.Getenv("FLOOR_KEEPER_CONFIG"))
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
@@ -52,6 +55,71 @@ func Main(role string) int {
 	}
 	if err != nil && (upgradeOnly || !errors.Is(err, context.Canceled)) {
 		logger.Error("keeper stopped", "error", err)
+		return 1
+	}
+	return 0
+}
+
+func runMeasureFinality(ctx context.Context, role string, args []string) int {
+	fallbackEndpoint := os.Getenv("FLOOR_RPC_URL")
+	if fallbackEndpoint == "" {
+		fallbackEndpoint = os.Getenv("ELYSIUM_TESTNET_RPC_URL")
+	}
+	if fallbackEndpoint == "" {
+		fallbackEndpoint = os.Getenv("ANVIL_RPC_URL")
+	}
+	makeLogger := func(endpoint string) *slog.Logger {
+		if endpoint == "" {
+			endpoint = fallbackEndpoint
+		}
+		return slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
+			ReplaceAttr: redactRPC(endpoint),
+		})).With("service", role, "version", buildinfo.Version)
+	}
+
+	flags, err := parseMeasureFinalityArgs(args)
+	if err != nil {
+		makeLogger("").Error("keeper stopped", "error", err)
+		return 1
+	}
+	cfg, err := loadFinalityConfig(os.Getenv("FLOOR_KEEPER_CONFIG"))
+	logger := makeLogger(cfg.RPC)
+	if err != nil {
+		logger.Error("keeper stopped", "error", err)
+		return 1
+	}
+	rpcClient, err := dialRPC(ctx, cfg.RPC, cfg.RPCTimeout)
+	if err != nil {
+		logger.Error("keeper stopped", "error", err)
+		return 1
+	}
+	defer rpcClient.Close()
+
+	opts := finalityOptions{
+		ChainID:         cfg.ChainID,
+		RPCEndpoint:     cfg.RPC,
+		RPCTimeout:      cfg.RPCTimeout,
+		Duration:        flags.duration,
+		Interval:        flags.interval,
+		PollInterval:    cfg.PollInterval,
+		QuoteTTL:        cfg.QuoteTTL,
+		SignatureTTL:    cfg.SignatureTTL,
+		ExecutionBudget: worker.HedgeExecutionBudget(cfg.PollInterval, cfg.RPCTimeout, cfg.QuoteTTL, cfg.SignatureTTL),
+		MinTerm:         flags.minTerm,
+		CSVPath:         flags.csvPath,
+	}
+	summary, ran, sampleErr := sampleFinality(ctx, rpcClient, opts, realFinalityClock{}, logger)
+	if ran {
+		if writeErr := writeFinalitySummary(os.Stdout, summary); writeErr != nil {
+			logger.Error("write finality summary failed", "error", writeErr)
+			return 1
+		}
+	}
+	if sampleErr != nil {
+		logger.Error("finality measurement stopped", "error", sampleErr)
+		return 1
+	}
+	if !summary.Completed || !summary.WindowValid {
 		return 1
 	}
 	return 0
@@ -128,18 +196,26 @@ func upgradeState(ctx context.Context, cfg config, logger *slog.Logger) error {
 	return nil
 }
 
-func connect(ctx context.Context, cfg config, db store.Store, signer, sender *ecdsa.PrivateKey) (*chain.Client, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, cfg.RPCTimeout)
+func dialRPC(ctx context.Context, endpoint string, timeout time.Duration) (*ethclient.Client, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	rpcClient, err := ethclient.DialContext(dialCtx, cfg.RPC)
+	rpcClient, err := ethclient.DialContext(dialCtx, endpoint)
 	if err != nil {
-		return nil, fmt.Errorf("connect to keeper RPC: %w", err)
+		return nil, redactRPCError(endpoint, fmt.Errorf("connect to keeper RPC: %w", err))
+	}
+	return rpcClient, nil
+}
+
+func connect(ctx context.Context, cfg config, db store.Store, signer, sender *ecdsa.PrivateKey) (*chain.Client, error) {
+	rpcClient, err := dialRPC(ctx, cfg.RPC, cfg.RPCTimeout)
+	if err != nil {
+		return nil, err
 	}
 	client, err := chain.New(ctx, rpcClient, new(big.Int).SetUint64(cfg.ChainID), common.HexToAddress(cfg.Market),
 		cfg.DeploymentBlock, cfg.RPCTimeout, db, signer, sender)
 	if err != nil {
 		rpcClient.Close()
-		return nil, fmt.Errorf("initialize Floor deployment: %w", err)
+		return nil, redactRPCError(cfg.RPC, fmt.Errorf("initialize Floor deployment: %w", err))
 	}
 	client.RecoveryTipFloorWei = cfg.RecoveryTipFloorWei
 	return client, nil

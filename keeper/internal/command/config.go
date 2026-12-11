@@ -46,43 +46,73 @@ type config struct {
 	Observability       string        `yaml:"observability_addr"`
 }
 
-func loadConfig(path string) (config, error) {
-	c := config{
+func defaultConfig() config {
+	return config{
 		ChainID: 31337, PollInterval: time.Second, RPCTimeout: 10 * time.Second,
 		SignatureTTL: 30 * time.Second, MarkInterval: 15 * time.Second, MoveBPS: 100, QuoteTTL: 15 * time.Second,
 		Volatility: 0.6, MarkSource: "static", RecoveryTipFloorWei: chain.DefaultRecoveryTipFloorWei,
 	}
+}
+
+func decodeConfigFile(path string, dst *config) error {
 	// #nosec G304,G703 -- The operator supplies the local configuration path through FLOOR_KEEPER_CONFIG.
 	file, err := os.Open(path)
 	if err != nil {
-		return c, fmt.Errorf("open FLOOR_KEEPER_CONFIG: %w", err)
+		return fmt.Errorf("open FLOOR_KEEPER_CONFIG: %w", err)
 	}
 	defer func() { _ = file.Close() }()
 	decoder := yaml.NewDecoder(file)
 	decoder.KnownFields(true)
-	if err := decoder.Decode(&c); err != nil {
-		return c, fmt.Errorf("invalid keeper YAML configuration: %w", err)
+	if err := decoder.Decode(dst); err != nil {
+		return fmt.Errorf("invalid keeper YAML configuration: %w", err)
 	}
 	var extra any
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		return c, errors.New("keeper configuration must contain one YAML document")
+		return errors.New("keeper configuration must contain one YAML document")
+	}
+	return nil
+}
+
+func (c *config) applyRPCFallback() {
+	if c.RPC != "" {
+		return
+	}
+	if c.ChainID == 99801 {
+		c.RPC = os.Getenv("ELYSIUM_TESTNET_RPC_URL")
+	} else {
+		c.RPC = os.Getenv("ANVIL_RPC_URL")
+	}
+}
+
+func loadConfig(path string) (config, error) {
+	c := defaultConfig()
+	if err := decodeConfigFile(path, &c); err != nil {
+		return c, err
 	}
 	if err := c.applyOverrides(); err != nil {
 		return c, err
 	}
-	if c.RPC == "" {
-		if c.ChainID == 99801 {
-			c.RPC = os.Getenv("ELYSIUM_TESTNET_RPC_URL")
-		} else {
-			c.RPC = os.Getenv("ANVIL_RPC_URL")
-		}
-	}
+	c.applyRPCFallback()
 	dir := filepath.Dir(path)
 	c.StatePath = resolvePath(dir, c.StatePath)
-	for i, path := range c.QuoteCSVs {
-		c.QuoteCSVs[i] = resolvePath(dir, path)
+	for i, quotePath := range c.QuoteCSVs {
+		c.QuoteCSVs[i] = resolvePath(dir, quotePath)
 	}
 	return c, c.validate()
+}
+
+func loadFinalityConfig(path string) (config, error) {
+	c := defaultConfig()
+	if path != "" {
+		if err := decodeConfigFile(path, &c); err != nil {
+			return c, err
+		}
+	}
+	if err := c.applyOverrides(); err != nil {
+		return c, err
+	}
+	c.applyRPCFallback()
+	return c, c.validateFinality()
 }
 
 func (c *config) applyOverrides() error {
@@ -154,7 +184,7 @@ func splitList(value string) []string {
 	return result
 }
 
-func (c config) validate() error {
+func (c config) validateEndpoint() error {
 	endpoint, err := url.Parse(c.RPC)
 	if err != nil || endpoint.Hostname() == "" {
 		return errors.New("keeper RPC must be an HTTP or WebSocket URL")
@@ -173,6 +203,23 @@ func (c config) validate() error {
 		}
 	case c.ChainID != 99801:
 		return errors.New("keeper supports local Anvil and Elysium testnet")
+	}
+	return nil
+}
+
+func (c config) validateFinality() error {
+	if err := c.validateEndpoint(); err != nil {
+		return err
+	}
+	if c.RPCTimeout <= 0 || c.PollInterval <= 0 || c.SignatureTTL < time.Second || c.QuoteTTL < time.Second {
+		return errors.New("keeper requires positive rpc_timeout, poll_interval, signature_ttl, and quote_ttl")
+	}
+	return nil
+}
+
+func (c config) validate() error {
+	if err := c.validateEndpoint(); err != nil {
+		return err
 	}
 	if c.StatePath == "" || !nonzeroAddress(c.Market) || !nonzeroAddress(c.Relay) {
 		return errors.New("keeper requires state_path, market, and simulated_settlement_relay")

@@ -19,6 +19,90 @@ import (
 
 var endpointPattern = regexp.MustCompile(`(?i)(?:https?|wss?)(?:://|%3a%2f%2f)[^\s"'<>]+`)
 
+type redactedError struct {
+	msg   string
+	cause error // strictly context.Canceled or context.DeadlineExceeded when matched; never retains raw secret strings
+}
+
+func (e redactedError) Error() string { return e.msg }
+func (e redactedError) Unwrap() error { return e.cause }
+
+func redactRPCError(endpoint string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var cause error
+	switch {
+	case errors.Is(err, context.Canceled):
+		cause = context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		cause = context.DeadlineExceeded
+	}
+	return redactedError{
+		msg:   redactRPCString(endpoint, err.Error()),
+		cause: cause,
+	}
+}
+
+func redactRPCString(endpoint, value string) string {
+	if endpoint != "" {
+		for _, form := range []string{endpoint, url.QueryEscape(endpoint), url.PathEscape(endpoint)} {
+			value = strings.ReplaceAll(value, form, "[RPC URL]")
+		}
+	}
+	value = endpointPattern.ReplaceAllString(value, "[RPC URL]")
+	if endpoint == "" {
+		return value
+	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return value
+	}
+	if parsed.User != nil {
+		if pw, ok := parsed.User.Password(); ok && pw != "" {
+			if userinfo := parsed.User.String(); userinfo != "" {
+				value = strings.ReplaceAll(value, userinfo, "[REDACTED]")
+			}
+			for _, form := range []string{pw, url.QueryEscape(pw), url.PathEscape(pw)} {
+				value = strings.ReplaceAll(value, form, "[REDACTED]")
+			}
+		}
+	}
+	if parsed.RawQuery != "" {
+		for _, form := range []string{parsed.RawQuery, url.QueryEscape(parsed.RawQuery)} {
+			value = strings.ReplaceAll(value, form, "[REDACTED]")
+		}
+		for _, vals := range parsed.Query() {
+			for _, v := range vals {
+				if len(v) >= 3 {
+					for _, form := range []string{v, url.QueryEscape(v)} {
+						value = strings.ReplaceAll(value, form, "[REDACTED]")
+					}
+				}
+			}
+		}
+	}
+	if len(parsed.Path) > 1 {
+		for _, form := range []string{parsed.Path, parsed.EscapedPath()} {
+			if len(form) > 1 {
+				value = strings.ReplaceAll(value, form, "/[REDACTED]")
+			}
+		}
+		for seg := range strings.SplitSeq(strings.Trim(parsed.Path, "/"), "/") {
+			if len(seg) >= 4 {
+				value = strings.ReplaceAll(value, seg, "[REDACTED]")
+			}
+		}
+	}
+	if parsed.Host != "" {
+		value = strings.ReplaceAll(value, parsed.Host, "[RPC HOST]")
+	}
+	if host := parsed.Hostname(); host != "" {
+		value = strings.ReplaceAll(value, host, "[RPC HOST]")
+	}
+	return value
+}
+
 func redactRPC(endpoint string) func([]string, slog.Attr) slog.Attr {
 	return func(_ []string, attr slog.Attr) slog.Attr {
 		var value string
@@ -37,12 +121,7 @@ func redactRPC(endpoint string) func([]string, slog.Attr) slog.Attr {
 		default:
 			return attr
 		}
-		if endpoint != "" {
-			for _, form := range []string{endpoint, url.QueryEscape(endpoint), url.PathEscape(endpoint)} {
-				value = strings.ReplaceAll(value, form, "[RPC URL]")
-			}
-		}
-		return slog.String(attr.Key, endpointPattern.ReplaceAllString(value, "[RPC URL]"))
+		return slog.String(attr.Key, redactRPCString(endpoint, value))
 	}
 }
 
