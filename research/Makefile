@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-# Python 3.11 is pinned in .python-version; uv version is pinned in CI (UV_VERSION)
+# Python 3.15 is pinned in .python-version; uv version is pinned in CI (UV_VERSION)
 UV ?= uv
 
 .PHONY: help setup build test lint fmt check shell clean
@@ -23,8 +23,8 @@ lint: ## No linter configured yet; no-op
 fmt: ## No formatter configured yet; no-op
 	@echo "research: no formatter configured"
 
-check: setup ## CI gate (ci.yml runs this target): locked sync, assert Python is 3.11
-	$(UV) run python -c "import sys; assert sys.version_info[:2] == (3, 11), sys.version"
+check: setup ## CI gate (ci.yml runs this target): locked sync, assert Python is 3.15
+	$(UV) run python -c "import sys; assert sys.version_info[:2] == (3, 15), sys.version"
 
 shell: ## Run a script in the locked env: make shell CMD="python script.py"
 	$(UV) run $(CMD)
